@@ -3,7 +3,7 @@
 // then keeps the user in a PHP session. Replaces the browser-only login.html.
 require __DIR__ . '/includes/auth.php';
 
-const HOME_PAGE      = 'module_4/index.html';   // page shown after login
+const HOME_PAGE      = 'module_4/index.php';    // page shown after login
 const MAX_FAILS      = 5;                       // wrong passwords in a row ...
 const LOCK_SECONDS   = 60;                      // ... then wait this long
 

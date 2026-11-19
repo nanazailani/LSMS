@@ -1,12 +1,12 @@
 /* =====================================================================
    IPTB-LSMS · Module 4 · Reports and Low-Stock Alerts
    Each page sets <body data-page="..."> to select its view.
-   Saved reports and alert settings persist in localStorage.
+   SEED is built fresh by PHP on every request (see module_4/_inc.php). Saving a report or an alert
+   setting posts back to the current PHP page, which writes it to the database and this reloads.
    ===================================================================== */
 (function () {
 "use strict";
 const DB = SEED, OPEN = DB.openingDate, TODAY = DB.today;
-const STORE_KEY = "iptb-lsms-m4-v3";   // v3: reports and alerts are per location
 
 // ------------------------------------------------------------------ locations (see ../lsms.js)
 // Records in data.js without "loc" belong to Kuantan (PHG). Admin can switch location; staff only see their own.
@@ -54,9 +54,13 @@ const ICON = {
 };
 const icon = k => `<svg viewBox="0 0 24 24" aria-hidden="true">${ICON[k]}</svg>`;
 
-// ------------------------------------------------------------------ state (localStorage, safe)
-function readStore() { try { const s = JSON.parse(localStorage.getItem(STORE_KEY)); return s && s.rule ? s : null; } catch (e) { return null; } }
-function persist() { try { localStorage.setItem(STORE_KEY, JSON.stringify(S)); } catch (e) {} }
+// ------------------------------------------------------------------ server actions (POST to the current PHP page)
+function postForm(action, pairs) {
+  const body = new URLSearchParams();
+  body.set("action", action); body.set("csrf", DB.csrf);
+  pairs.forEach(([k, v]) => body.append(k, v));
+  return fetch(location.pathname, { method: "POST", body }).then(r => r.json());
+}
 // ------------------------------------------------------------------ stock movements (from Modules 2 and 3)
 const MV = [];
 DB.deliveries.forEach(d => d.items.forEach(i => MV.push({ date: d.date, loc: d.loc || "PHG", productId: i.productId, kind: "Received", deliveryId: d.id, ref: d.invoice + " · " + d.supplier, inQty: i.qty, outQty: 0 })));
@@ -176,15 +180,6 @@ function validate(P) {
   return null;
 }
 
-function saveReport(r, silent) {
-  const copy = JSON.parse(JSON.stringify(r));
-  copy.id = "RPT-" + String(S.nextNo++).padStart(4, "0");
-  const now = new Date();
-  copy.generatedAt = TODAY + " " + now.toTimeString().slice(0, 5);
-  S.saved.unshift(copy);
-  if (!silent) persist();
-  return copy;
-}
 // staff only see reports of their own location; admin sees the location picked in the location bar
 const visible = r => LS.isAdmin ? (!VIEW || r.loc === VIEW) : r.loc === LS.myLoc;
 const visibleReports = () => S.saved.filter(visible);
@@ -348,18 +343,8 @@ function closeConfirm() { $("#confirmBg")?.classList.remove("show"); }
 const opt = (v, l, sel) => `<option value="${esc(v)}" ${String(v) === String(sel) ? "selected" : ""}>${esc(l)}</option>`;
 const productOptions = sel => DB.products.map(p => opt(p.id, `${p.sku} · ${p.name} ${p.grade}`, sel)).join("");
 
-let S = readStore();
-if (!S) {
-  S = { rule: { ...DEFAULT_RULE }, prodRule: {}, saved: [], nextNo: 1 };
-  DB.products.forEach(p => (S.prodRule[p.id] = { level: null, enabled: true }));
-  [[{ type: "monthly", month: "2026-09" }, "2026-10-01 09:15"],
-   [{ type: "monthly", month: "2026-09", loc: "KTN" }, "2026-10-01 09:30"],
-   [{ type: "product", productId: 4, from: "2026-09-01", to: "2026-10-05", loc: "PHG" }, "2026-10-05 08:40"],
-   [{ type: "daily", date: "2026-10-04", status: "flagged", loc: "PHG" }, "2026-10-05 08:55"],
-   [{ type: "daily", date: "2026-10-05", status: "flagged", loc: "KTN" }, "2026-10-05 09:10"]]
-    .forEach(([p, at]) => { const r = saveReport(buildReport(p), true); r.generatedAt = at; });
-  persist();
-}
+let S = { rule: { ...DEFAULT_RULE, ...DB.rule }, prodRule: { ...DB.prodRule }, saved: DB.saved.slice() };
+DB.products.forEach(p => { if (!S.prodRule[p.id]) S.prodRule[p.id] = { level: null, enabled: true }; });
 
 // ================================================================== PAGES
 const Pages = {};
@@ -374,23 +359,23 @@ Pages.dashboard = () => {
   layout("dashboard", {
     crumbs: "Home", title: "Overview",
     desc: `Month-to-date stock position and alert status at ${esc(VIEW ? locLabel(VIEW) : "all locations")} (${periodText(mtd.from, mtd.to)}).`,
-    actions: `<a class="btn" href="alerts.html">${icon("bell")}View alerts</a><a class="btn primary" href="generate.html">${icon("plus")}Generate report</a>`,
+    actions: `<a class="btn" href="alerts.php">${icon("bell")}View alerts</a><a class="btn primary" href="generate.php">${icon("plus")}Generate report</a>`,
   }, `
   <div class="stack">
     ${fl.length ? `<div class="banner" role="alert"><span class="ico">!</span><div class="grow"><strong>${fl.length} product${fl.length > 1 ? "s need" : " needs"} re-ordering</strong>
       <span class="meta">${fl.slice(0, 4).map(r => esc(r.p.sku + " " + r.p.name + (VIEW ? "" : " (" + locShort(r.loc) + ")"))).join(" · ")}${fl.length > 4 ? " and " + (fl.length - 4) + " more" : ""}</span></div>
-      <a class="btn sm" href="alerts.html">Review alerts ${icon("arrow")}</a></div>`
+      <a class="btn sm" href="alerts.php">Review alerts ${icon("arrow")}</a></div>`
       : `<div class="banner ok"><span class="ico">✓</span><div><strong>All products are above their alert level</strong></div></div>`}
     ${moduleSummary(mtd.sum)}
     <div class="grid-3-1">
-      <div class="card"><div class="card-head"><div><h3>Units sold per day</h3><p>Last 14 days · all products</p></div><a class="link" href="generate.html?type=range&from=${addDays(TODAY, -13)}&to=${TODAY}&loc=${VIEW}&run=1">Open as report</a></div>
+      <div class="card"><div class="card-head"><div><h3>Units sold per day</h3><p>Last 14 days · all products</p></div><a class="link" href="generate.php?type=range&from=${addDays(TODAY, -13)}&to=${TODAY}&loc=${VIEW}&run=1">Open as report</a></div>
         <div class="card-body">${barChart(last14.series)}</div></div>
-      <div class="card"><div class="card-head"><div><h3>Needs re-order</h3><p>Lowest stock first</p></div><a class="link" href="alerts.html">View all</a></div>
+      <div class="card"><div class="card-head"><div><h3>Needs re-order</h3><p>Lowest stock first</p></div><a class="link" href="alerts.php">View all</a></div>
         <ul class="list">${fl.slice(0, 5).map(r => `<li><div class="grow"><span class="pname">${esc(r.p.name)}</span><span class="sub">${esc(r.p.sku)} · ${esc(r.p.grade)} · ${n0(r.bal)} left${esc(where(r))}</span></div>${PILL[r.st]}</li>`).join("") || `<li><div class="empty">Nothing to re-order.</div></li>`}</ul></div>
     </div>
-    <div class="card"><div class="card-head"><div><h3>Recent reports</h3><p>Latest saved reports</p></div><a class="link" href="reports.html">View all</a></div>
-      <ul class="list">${visibleReports().slice(0, 4).map(r => `<li><div class="grow"><span class="pname">${esc(r.title)}</span><span class="sub">${esc(r.id)} · ${periodText(r.from, r.to)} · ${esc(r.filters.slice(1).join(" · "))}</span></div><a class="btn sm" href="report.html?id=${r.id}">Open</a></li>`).join("")
-        || `<li><div class="empty"><b>No reports yet</b><a class="btn primary sm" href="generate.html">Generate report</a></div></li>`}</ul></div>
+    <div class="card"><div class="card-head"><div><h3>Recent reports</h3><p>Latest saved reports</p></div><a class="link" href="reports.php">View all</a></div>
+      <ul class="list">${visibleReports().slice(0, 4).map(r => `<li><div class="grow"><span class="pname">${esc(r.title)}</span><span class="sub">${esc(r.id)} · ${periodText(r.from, r.to)} · ${esc(r.filters.slice(1).join(" · "))}</span></div><a class="btn sm" href="report.php?id=${r.id}">Open</a></li>`).join("")
+        || `<li><div class="empty"><b>No reports yet</b><a class="btn primary sm" href="generate.php">Generate report</a></div></li>`}</ul></div>
   </div>`);
   wireTips(document);
 };
@@ -401,9 +386,9 @@ Pages.alerts = () => {
   const low = rows.filter(r => r.st === "low").length, out = rows.filter(r => r.st === "out").length;
   const cost = rows.reduce((a, r) => a + r.suggest * r.p.cost, 0);
   layout("alerts", {
-    crumbs: crumbs(["Home", "index.html"], ["Low-stock alerts"]), title: "Low-stock alerts",
+    crumbs: crumbs(["Home", "index.php"], ["Low-stock alerts"]), title: "Low-stock alerts",
     desc: "Products at or below their alert level. Flagged items need to be re-ordered from the supplier.",
-    actions: `<a class="btn" href="settings.html">${icon("sliders")}Alert settings</a><a class="btn primary" href="generate.html?type=daily&date=${TODAY}&status=flagged&loc=${VIEW}&run=1">${icon("plus")}Generate re-order report</a>`,
+    actions: `<a class="btn" href="settings.php">${icon("sliders")}Alert settings</a><a class="btn primary" href="generate.php?type=daily&date=${TODAY}&status=flagged&loc=${VIEW}&run=1">${icon("plus")}Generate re-order report</a>`,
   }, `
   <div class="stack">
     <details class="help card card-pad" open>
@@ -445,7 +430,7 @@ Pages.alerts = () => {
       <td class="num">${triggerLevel(r.p)}${S.rule.mode === "buffer" ? `<span class="sub">${alertLevel(r.p)} + ${S.rule.buffer}%</span>` : ""}</td>
       <td class="num">${r.avg.toFixed(1)}</td><td class="num">${r.bal <= 0 ? "0" : r.days === null ? "–" : r.days < 1 ? "&lt; 1" : Math.floor(r.days)}</td>
       <td class="num">${r.suggest ? n0(r.suggest) : "–"}</td><td>${PILL[r.st]}</td>
-      <td><a class="link" href="generate.html?type=product&productId=${r.p.id}&from=${OPEN}&to=${TODAY}&loc=${r.loc}&run=1">History</a></td></tr>`).join("")
+      <td><a class="link" href="generate.php?type=product&productId=${r.p.id}&from=${OPEN}&to=${TODAY}&loc=${r.loc}&run=1">History</a></td></tr>`).join("")
       || `<tr><td colspan="10"><div class="empty"><b>No products match</b>Clear the search or choose another status.</div></td></tr>`;
   };
   ["#aQ", "#aBrand", "#aType"].forEach(s => $(s).addEventListener("input", draw));
@@ -461,7 +446,7 @@ Pages.generate = () => {
     loc: LS.isAdmin ? (qs.has("loc") ? qs.get("loc") : VIEW) : LS.myLoc };
   const types = [["daily", "Daily", "Stock for one day"], ["monthly", "Monthly", "Whole month, up to today"], ["range", "Date range", "Any period you choose"], ["product", "Per product", "One product with every movement"]];
   layout("generate", {
-    crumbs: crumbs(["Home", "index.html"], ["Reports", "reports.html"], ["Generate report"]), title: "Generate report",
+    crumbs: crumbs(["Home", "index.php"], ["Reports", "reports.php"], ["Generate report"]), title: "Generate report",
     desc: `Select report type, period and filters. Preview before saving. Data available from ${fmtDate(OPEN)} to ${fmtDate(TODAY)}.`, noLoc: true,
   }, `
   <ol class="steps" id="steps"><li class="done">Report type</li><li class="current">Period & filters</li><li>Preview & save</li></ol>
@@ -487,7 +472,7 @@ Pages.generate = () => {
         <label class="field" data-for="daily monthly range">Stock status (end of period)<select name="status">${Object.entries(STATUS_LABEL).map(([k, l]) => opt(k, l, P0.status)).join("")}</select></label>
       </div>
       <div class="err" id="gErr" role="alert"></div></div>
-    <div class="form-foot"><a class="btn ghost" href="generate.html">Reset</a><button class="btn primary" type="submit">Preview report ${icon("arrow")}</button></div>
+    <div class="form-foot"><a class="btn ghost" href="generate.php">Reset</a><button class="btn primary" type="submit">Preview report ${icon("arrow")}</button></div>
   </form>
   <div id="preview" style="margin-top:24px"></div>`);
   const form = $("#gForm");
@@ -523,7 +508,14 @@ Pages.generate = () => {
       <div class="page-actions"><button class="btn" id="pCsv">${icon("download")}Export CSV</button><button class="btn" id="pPrint">${icon("print")}Print</button><button class="btn primary" id="pSave">${icon("save")}Save report</button></div></div>
       ${reportBody(current)}`;
     wireReportBody($("#preview"));
-    $("#pSave").onclick = () => { const s = saveReport(current); setFlash(`${s.id} saved successfully.`); location.href = "report.html?id=" + s.id; };
+    $("#pSave").onclick = () => {
+      $("#pSave").disabled = true;
+      postForm("save_report", [["report", JSON.stringify(current)]]).then(res => {
+        if (!res.ok) { $("#pSave").disabled = false; toast(res.error || "Could not save the report."); return; }
+        setFlash(`${res.id} saved successfully.`);
+        location.href = "report.php?id=" + res.id;
+      });
+    };
     $("#pPrint").onclick = () => window.print();
     $("#pCsv").onclick = () => exportCSV(current);
     $("#preview").scrollIntoView({ behavior: "smooth", block: "start" });
@@ -536,9 +528,9 @@ Pages.generate = () => {
 // ---------------- Saved reports ----------------
 Pages.reports = () => {
   layout("reports", {
-    crumbs: crumbs(["Home", "index.html"], ["Reports"], ["Saved reports"]), title: "Saved reports",
+    crumbs: crumbs(["Home", "index.php"], ["Reports"], ["Saved reports"]), title: "Saved reports",
     desc: "View, print or export previously saved reports.",
-    actions: `<a class="btn primary" href="generate.html">${icon("plus")}New report</a>`,
+    actions: `<a class="btn primary" href="generate.php">${icon("plus")}New report</a>`,
   }, `
   <div class="card">
     <div class="toolbar">
@@ -561,15 +553,18 @@ Pages.reports = () => {
     const rows = visibleReports().filter(r => (!f || r.to >= f) && (!t || r.from <= t) && (!ty || r.type === ty)
       && (!b || r.rows.some(x => x.brand === b)) && (!p || r.rows.some(x => x.sku === p.sku)));
     $("#sRows").innerHTML = rows.map(r => `<tr>
-      <td><a class="link" href="report.html?id=${r.id}">${esc(r.id)}</a></td><td>${esc(r.title)}</td><td>${periodText(r.from, r.to)}</td><td class="loccol">${esc(r.loc ? locShort(r.loc) : "All locations")}</td>
+      <td><a class="link" href="report.php?id=${r.id}">${esc(r.id)}</a></td><td>${esc(r.title)}</td><td>${periodText(r.from, r.to)}</td><td class="loccol">${esc(r.loc ? locShort(r.loc) : "All locations")}</td>
       <td><span class="sub" style="font-size:13px">${esc(r.filters.slice(1).join(" · "))}</span></td>
       <td class="num">${n0(r.sum.balance)}</td><td class="num">${rm(r.sum.value)}</td><td>${genText(r.generatedAt)}</td>
-      <td><div class="row-actions"><a class="link" href="report.html?id=${r.id}">View</a><button class="link danger" data-del="${r.id}">Delete</button></div></td></tr>`).join("")
-      || `<tr><td colspan="9"><div class="empty">${visibleReports().length ? "<b>No reports match</b>Try adjusting the filters above." : '<b>No saved reports yet</b><br><a class="btn primary" href="generate.html">Generate report</a>'}</div></td></tr>`;
+      <td><div class="row-actions"><a class="link" href="report.php?id=${r.id}">View</a><button class="link danger" data-del="${r.id}">Delete</button></div></td></tr>`).join("")
+      || `<tr><td colspan="9"><div class="empty">${visibleReports().length ? "<b>No reports match</b>Try adjusting the filters above." : '<b>No saved reports yet</b><br><a class="btn primary" href="generate.php">Generate report</a>'}</div></td></tr>`;
     $$("[data-del]").forEach(btn => btn.onclick = () => {
       const r = findReport(btn.dataset.del);
       confirmBox("Delete report?", `${r.id} · ${r.title} (${periodText(r.from, r.to)}) will be removed. This cannot be undone.`, "Delete", () => {
-        S.saved = S.saved.filter(x => x.id !== r.id); persist(); toast(r.id + " deleted"); draw();
+        postForm("report_delete", [["id", r.id]]).then(res => {
+          if (!res.ok) { toast(res.error || "Could not delete the report."); return; }
+          S.saved = S.saved.filter(x => x.id !== r.id); toast(r.id + " deleted"); draw();
+        });
       });
     });
   };
@@ -582,22 +577,25 @@ Pages.reports = () => {
 Pages.report = () => {
   const r = findReport(qs.get("id"));
   if (!r) {
-    layout("reports", { crumbs: crumbs(["Home", "index.html"], ["Saved reports", "reports.html"], ["Not found"]), title: "Report not found", noLoc: true },
-      `<div class="card"><div class="empty"><b>Report not found</b>This report may have been deleted.<br><a class="btn" href="reports.html">Back to saved reports</a></div></div>`);
+    layout("reports", { crumbs: crumbs(["Home", "index.php"], ["Saved reports", "reports.php"], ["Not found"]), title: "Report not found", noLoc: true },
+      `<div class="card"><div class="empty"><b>Report not found</b>This report may have been deleted.<br><a class="btn" href="reports.php">Back to saved reports</a></div></div>`);
     return;
   }
   layout("reports", {
-    crumbs: crumbs(["Home", "index.html"], ["Saved reports", "reports.html"], [r.id]), noLoc: true,
+    crumbs: crumbs(["Home", "index.php"], ["Saved reports", "reports.php"], [r.id]), noLoc: true,
     title: `${esc(r.title)} <span class="sub" style="display:inline;font-size:16px;font-weight:600">${esc(r.id)}</span>`,
     extra: `<div class="report-meta"><span><b>Period:</b> ${periodText(r.from, r.to)}</span><span><b>Location:</b> ${esc(locLabel(r.loc))}</span><span><b>Generated:</b> ${genText(r.generatedAt)}</span><span><b>By:</b> Store manager</span></div>
             <div class="filters-used">${r.filters.map(f => `<span>${esc(f)}</span>`).join("")}</div>`,
-    actions: `<a class="btn" href="reports.html">${icon("back")}Back</a><button class="btn danger" id="rDel">${icon("trash")}Delete</button><button class="btn" id="rCsv">${icon("download")}Export CSV</button><button class="btn primary" id="rPrint">${icon("print")}Print</button>`,
+    actions: `<a class="btn" href="reports.php">${icon("back")}Back</a><button class="btn danger" id="rDel">${icon("trash")}Delete</button><button class="btn" id="rCsv">${icon("download")}Export CSV</button><button class="btn primary" id="rPrint">${icon("print")}Print</button>`,
   }, reportBody(r));
   wireReportBody(document);
   $("#rPrint").onclick = () => window.print();
   $("#rCsv").onclick = () => exportCSV(r);
   $("#rDel").onclick = () => confirmBox("Delete report?", `${r.id} · ${r.title} will be removed. This cannot be undone.`, "Delete", () => {
-    S.saved = S.saved.filter(x => x.id !== r.id); persist(); setFlash(r.id + " deleted."); location.href = "reports.html";
+    postForm("report_delete", [["id", r.id]]).then(res => {
+      if (!res.ok) { toast(res.error || "Could not delete the report."); return; }
+      setFlash(r.id + " deleted."); location.href = "reports.php";
+    });
   });
 };
 
@@ -605,7 +603,7 @@ Pages.report = () => {
 Pages.settings = () => {
   const R = S.rule;
   layout("settings", {
-    crumbs: crumbs(["Home", "index.html"], ["Alert settings"]), title: "Alert settings", noLoc: true,
+    crumbs: crumbs(["Home", "index.php"], ["Alert settings"]), title: "Alert settings", noLoc: true,
     desc: "Configure when products are flagged for re-ordering. Changes take effect immediately.",
   }, `
   <div class="stack">
@@ -653,21 +651,31 @@ Pages.settings = () => {
     else if (f.elements.mult.value === "" || isNaN(m) || m < 1 || m > 5) err = "Re-order multiplier must be between 1 and 5.";
     $("#ruleErr").textContent = err ? "⚠ " + err : "";
     if (err) return;
-    S.rule = { mode, buffer: mode === "buffer" ? b : S.rule.buffer, window: +f.elements.window.value, mult: m };
-    persist(); setFlash("Alert rule saved."); location.reload();
+    const win = +f.elements.window.value, buf = mode === "buffer" ? b : S.rule.buffer;
+    postForm("rule_save", [["mode", mode], ["buffer", String(buf)], ["window", String(win)], ["mult", String(m)]]).then(res => {
+      if (!res.ok) { $("#ruleErr").textContent = "⚠ " + (res.error || "Could not save the alert rule."); return; }
+      setFlash("Alert rule saved."); location.reload();
+    });
   });
   $("#prodForm").addEventListener("submit", e => {
     e.preventDefault();
-    const next = {};
+    const pairs = [];
     for (const p of DB.products) {
       const raw = $(`[data-level="${p.id}"]`).value.trim(), n = Number(raw);
       if (raw !== "" && (!Number.isInteger(n) || n < 0 || n > 9999)) { $("#prodErr").textContent = `⚠ ${p.sku}: alert level must be a whole number from 0 to 9999.`; return; }
-      next[p.id] = { level: raw === "" ? null : n, enabled: $(`[data-on="${p.id}"]`).checked };
+      pairs.push([`items[${p.id}][level]`, raw]);
+      if ($(`[data-on="${p.id}"]`).checked) pairs.push([`items[${p.id}][enabled]`, "1"]);
     }
-    S.prodRule = next; persist(); setFlash("Product alert levels saved."); location.reload();
+    postForm("prod_save", pairs).then(res => {
+      if (!res.ok) { $("#prodErr").textContent = "⚠ " + (res.error || "Could not save the product levels."); return; }
+      setFlash("Product alert levels saved."); location.reload();
+    });
   });
   $("#resetRules").onclick = () => confirmBox("Reset alert settings?", "The alert rule and all product levels will go back to default.", "Reset", () => {
-    S.rule = { ...DEFAULT_RULE }; DB.products.forEach(p => (S.prodRule[p.id] = { level: null, enabled: true })); persist(); setFlash("Alert settings reset to default."); location.reload();
+    postForm("reset_settings", []).then(res => {
+      if (!res.ok) { toast(res.error || "Could not reset alert settings."); return; }
+      setFlash("Alert settings reset to default."); location.reload();
+    });
   });
 };
 

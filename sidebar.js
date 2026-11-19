@@ -6,12 +6,12 @@
       { n: 1, name: 'Product Management',  path: 'module 1/products.php' },
       { n: 2, name: 'Stock Receiving',     path: 'module_2/stock-receiving.php' },
       { n: 3, name: 'Sales & Adjustment',  path: 'module_3/sales-adjustment.html' },
-      { n: 4, name: 'Reports & Alerts',   path: 'module_4/index.html', sub: [
-        { name: 'Overview', path: 'module_4/index.html' },
-        { name: 'Low-stock alerts', path: 'module_4/alerts.html' },
-        { name: 'Generate report', path: 'module_4/generate.html' },
-        { name: 'Saved reports', path: 'module_4/reports.html' },
-        { name: 'Alert settings', path: 'module_4/settings.html' }
+      { n: 4, name: 'Reports & Alerts',   path: 'module_4/index.php', sub: [
+        { name: 'Overview', path: 'module_4/index.php' },
+        { name: 'Low-stock alerts', path: 'module_4/alerts.php' },
+        { name: 'Generate report', path: 'module_4/generate.php' },
+        { name: 'Saved reports', path: 'module_4/reports.php' },
+        { name: 'Alert settings', path: 'module_4/settings.php' }
       ]},
       { n: 'A', name: 'Staff & Locations', path: 'admin/staff.php', admin: true }
     ];
