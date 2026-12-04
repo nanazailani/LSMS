@@ -10,6 +10,10 @@
   ];
   var script = document.currentScript;
   var root = new URL('./', script ? script.src : location.href).href;
+  // On a page with a Content-Security-Policy (Module 3) the <script> tag carries a nonce;
+  // the <style> tags made here need the same nonce or the browser ignores them.
+  var NONCE = (script && script.nonce) || '';
+  var nonceAttr = NONCE ? ' nonce="' + NONCE.replace(/"/g, '') + '"' : '';
 
   function esc(t) { return String(t == null ? '' : t).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
   function loc(id) { return LOCATIONS.filter(function (l) { return l.id === id || l.name === id; })[0] || null; }
@@ -47,6 +51,7 @@
 
   // inject once so in-page previews (e.g. an invoice inside a dialog) use the same look as the printout
   var st = document.createElement('style');
+  if (NONCE) st.setAttribute('nonce', NONCE);
   st.textContent = DOC_CSS;
   document.head.appendChild(st);
 
@@ -68,7 +73,7 @@
     document.body.appendChild(f);
     var w = f.contentWindow, d = w.document;
     d.open();
-    d.write('<!DOCTYPE html><html><head><meta charset="utf-8"><title>' + esc(title) + '</title><style>' + DOC_CSS +
+    d.write('<!DOCTYPE html><html><head><meta charset="utf-8"><title>' + esc(title) + '</title><style' + nonceAttr + '>' + DOC_CSS +
       '@page{size:A4;margin:14mm}body{margin:0}</style></head><body><div class="doc">' + html + '</div></body></html>');
     d.close();
     var done = false;

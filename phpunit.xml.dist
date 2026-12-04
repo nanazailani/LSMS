@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- PHPUnit 9, 10 or 11. Run from this folder:  vendor/bin/phpunit   (or: php phpunit.phar) -->
+<phpunit bootstrap="tests/bootstrap.php" colors="true">
+    <testsuites>
+        <testsuite name="Module 3 - Sales and Stock Adjustment">
+            <directory>tests</directory>
+        </testsuite>
+    </testsuites>
+</phpunit>

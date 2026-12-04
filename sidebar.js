@@ -55,6 +55,7 @@
   @media (prefers-reduced-motion:reduce){.sb,.sb-ov,.sb-btn i{transition:none}}';
   
     var style = document.createElement('style');
+    if (script && script.nonce) style.setAttribute('nonce', script.nonce);   // pages with a Content-Security-Policy
     style.textContent = css;
     document.head.appendChild(style);
   
@@ -106,12 +107,16 @@
     sb.id = 'lsms-sidebar';
     sb.className = 'sb';
     sb.setAttribute('aria-label', 'Menu modul');
-    sb.innerHTML = '<div class="sb-h"><div><img src="' + new URL('images/buraqoil-logo.png', root).href + '" alt="Buraqoil" onerror="this.hidden=true"><b>IPTB-LSMS</b><small>Lubricant Stock Management</small></div>' +
+    sb.innerHTML = '<div class="sb-h"><div><img src="' + new URL('images/buraqoil-logo.png', root).href + '" alt="Buraqoil"><b>IPTB-LSMS</b><small>Lubricant Stock Management</small></div>' +
       '<button type="button" class="sb-x" aria-label="Tutup menu">&times;</button></div><nav>' + links + '</nav>' +
       '<div class="sb-f">' + (user ? '<p class="sb-u">Log masuk sebagai <b>' + esc(user) + '</b>' +
         (loc ? '<br>Lokasi: <b>' + esc(loc) + '</b>' : '') + '</p>' : '') +
       '<button type="button" class="sb-out"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>Log out</button></div>';
   
+    // hide the logo if it is missing (a listener, not an inline onerror, so it also works under a CSP)
+    var logo = sb.querySelector('.sb-h img');
+    if (logo) logo.addEventListener('error', function () { logo.hidden = true; });
+
     var header = document.querySelector('header');
     if (header) {
       var row = header.querySelector('.in, .hin') || header;

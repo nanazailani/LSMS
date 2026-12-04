@@ -22,6 +22,15 @@ if (session_status() !== PHP_SESSION_ACTIVE) {
     session_start();
 }
 
+// Security headers for every PHP page (OWASP Secure Headers). A page with its own
+// Content-Security-Policy (Module 3) sends it with send_csp() from helpers.php.
+if (!headers_sent()) {
+    header_remove('X-Powered-By');                           // do not reveal the PHP version
+    header('X-Content-Type-Options: nosniff');
+    header('X-Frame-Options: DENY');                         // the pages cannot be shown inside another site
+    header('Referrer-Policy: same-origin');
+}
+
 const SESSION_IDLE_SECONDS = 7200;                         // log out after 2 hours without activity
 
 /** Show a plain error page when MySQL is not running or the database is missing. */
@@ -151,13 +160,13 @@ function logout_user(): void
  * This script copies the PHP session into sessionStorage for display only.
  * Access is decided by PHP (require_login / require_admin), never by these values.
  */
-function session_bridge_script(array $u): string
+function session_bridge_script(array $u, string $nonce = ''): string
 {
     $data = [
         'lsms_user' => $u['full_name'],
         'lsms_role' => $u['role'],
         'lsms_loc'  => (string)($u['location_code'] ?? ''),
     ];
-    return '<script>try{var d=' . json_encode($data, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT)
+    return '<script' . ($nonce !== '' ? ' nonce="' . e($nonce) . '"' : '') . '>try{var d=' . json_encode($data, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT)
          . ';for(var k in d)sessionStorage.setItem(k,d[k]);}catch(e){}</script>';
 }

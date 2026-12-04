@@ -498,13 +498,32 @@ function in_str($v): string
 /** product_id => SKU of the products that can still be sold, in product order. */
 function active_skus(PDO $pdo): array
 {
-    return array_column($pdo->query('SELECT product_id, sku FROM products WHERE is_active = 1 ORDER BY product_id')->fetchAll(), 'sku', 'product_id');
+    $rows = $pdo->query('SELECT product_id, sku FROM products WHERE is_active = 1 ORDER BY product_id')->fetchAll();
+    return array_column($rows, 'sku', 'product_id');
 }
 
 /** "1 unit", "3 units" */
 function units_text(int $n): string
 {
     return $n . ' unit' . ($n === 1 ? '' : 's');
+}
+
+/**
+ * Check a posted quantity (SQAP TC3-01): a whole number from 1 to 999999.
+ * $for names the line, e.g. ' for LUB-005'. Returns the error message, or null.
+ */
+function qty_error(string $qty, string $for = ''): ?string
+{
+    if ($qty === '' || (preg_match('/^[+-]?\d+$/', $qty) && (int)$qty < 1)) {
+        return 'Quantity must be at least 1' . $for . '.';
+    }
+    if (!preg_match('/^\d+$/', $qty)) {
+        return 'Quantity must be a whole number' . $for . '.';
+    }
+    if (strlen(ltrim($qty, '0')) > 6) {
+        return 'Quantity must be 999999 or less' . $for . '.';
+    }
+    return null;
 }
 
 /**
@@ -520,7 +539,8 @@ function validate_sale_lines(PDO $pdo, $rows, array $alsoAllowed = []): array
     if (!is_array($rows)) {
         $rows = [];
     }
-    $prods = array_column($pdo->query('SELECT product_id, sku, is_active FROM products')->fetchAll(), null, 'product_id');
+    $prods = $pdo->query('SELECT product_id, sku, is_active FROM products')->fetchAll();
+    $prods = array_column($prods, null, 'product_id');
 
     $items = [];
     foreach ($rows as $r) {
@@ -543,8 +563,8 @@ function validate_sale_lines(PDO $pdo, $rows, array $alsoAllowed = []): array
         if (isset($items[$pid])) {
             return [$sku . ' appears twice. Combine it into one line.', []];
         }
-        if (!preg_match('/^\d{1,6}$/', $qty) || (int)$qty < 1) {
-            return ['Quantity for ' . $sku . ' must be a whole number of at least 1.', []];
+        if (($m = qty_error($qty, ' for ' . $sku)) !== null) {
+            return [$m, []];
         }
         $items[$pid] = (int)$qty;
     }
@@ -561,8 +581,14 @@ function validate_sale_lines(PDO $pdo, $rows, array $alsoAllowed = []): array
  *
  * @return array [array $errors (field => message), array $clean values]
  */
-function validate_sale(PDO $pdo, array $in, array $allowedLocs, ?int $fixedLoc, array $keepProducts, string $today): array
-{
+function validate_sale(
+    PDO $pdo,
+    array $in,
+    array $allowedLocs,
+    ?int $fixedLoc,
+    array $keepProducts,
+    string $today
+): array {
     $err = [];
     $v   = [];
 
@@ -621,8 +647,8 @@ function validate_writeoff(PDO $pdo, array $in, array $allowedLocs, string $toda
     }
 
     $qty = in_str($in['qty'] ?? '');
-    if (!preg_match('/^\d{1,6}$/', $qty) || (int)$qty < 1) {
-        $err['qty'] = 'Quantity must be a whole number of at least 1.';
+    if (($m = qty_error($qty)) !== null) {
+        $err['qty'] = $m;
     } else {
         $v['qty'] = (int)$qty;
     }
@@ -684,7 +710,11 @@ function validate_count(PDO $pdo, array $in, array $allowedLocs, string $today):
             continue;
         }
         $s = in_str($sys[$pid] ?? '');
-        $v['lines'][$pid] = ['count' => (int)$c, 'sys' => preg_match('/^\d{1,9}$/', $s) ? (int)$s : null, 'remark' => $r];
+        $v['lines'][$pid] = [
+            'count'  => (int)$c,
+            'sys'    => preg_match('/^\d{1,9}$/', $s) ? (int)$s : null,
+            'remark' => $r,
+        ];
     }
     if (!$msgs && !$v['lines'] && $v['location_id'] !== null) {
         $msgs[] = 'Enter the physical count for at least one product.';
@@ -709,7 +739,8 @@ function lock_stock(PDO $pdo, int $locationId, array $productIds): array
     }
     $st = $pdo->prepare(
         'SELECT product_id, current_stock FROM location_stock
-          WHERE location_id = ? AND product_id IN (' . implode(',', array_fill(0, count($productIds), '?')) . ') FOR UPDATE'
+          WHERE location_id = ? AND product_id IN (' . implode(',', array_fill(0, count($productIds), '?')) . ')
+            FOR UPDATE'
     );
     $st->execute(array_merge([$locationId], $productIds));
     foreach ($st as $r) {
@@ -728,7 +759,8 @@ function check_sale_stock(array $stock, array $new, array $old, array $skus, str
     foreach ($new as $pid => $q) {
         $avail = ($stock[$pid] ?? 0) + ($old[$pid] ?? 0);
         if ($q > $avail) {
-            return 'Only ' . units_text($avail) . ' of ' . ($skus[$pid] ?? '?') . ' ' . ($avail === 1 ? 'is' : 'are') . ' '
+            return 'Only ' . units_text($avail) . ' of ' . ($skus[$pid] ?? '?') . ' '
+                . ($avail === 1 ? 'is' : 'are') . ' '
                 . (isset($old[$pid]) ? 'available' : 'in stock') . ' at ' . $where . '. Reduce the quantity.';
         }
     }
@@ -748,7 +780,8 @@ function check_count_lines(array $lines, array $stock, array $skus): array
     foreach ($lines as $pid => $l) {
         $now = $stock[$pid] ?? 0;
         if ($l['sys'] !== $now) {
-            $msgs[] = 'The system balance of ' . $skus[$pid] . ' changed to ' . $now . ' while you were counting. Check the count and confirm again.';
+            $msgs[] = 'The system balance of ' . $skus[$pid] . ' changed to ' . $now
+                . ' while you were counting. Check the count and confirm again.';
             $bad[$pid] = 'count';
             continue;
         }
@@ -759,4 +792,78 @@ function check_count_lines(array $lines, array $stock, array $skus): array
         }
     }
     return [$msgs, $bad];
+}
+
+/**
+ * A random value for this response. Only <script> and <style> tags that carry it may run,
+ * so text injected into the page cannot run as script even if it is not escaped.
+ */
+function csp_nonce(): string
+{
+    static $nonce = null;
+    return $nonce ??= base64_encode(random_bytes(16));
+}
+
+/** Strict Content-Security-Policy: scripts and styles only from this site or with the nonce. */
+function send_csp(): void
+{
+    $n = csp_nonce();
+    header(
+        "Content-Security-Policy: default-src 'self'; script-src 'self' 'nonce-$n'; style-src 'self' 'nonce-$n'; "
+        . "img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; "
+        . "form-action 'self'; frame-ancestors 'none'"
+    );
+}
+
+/**
+ * Undo an open transaction without throwing. If the database connection was lost,
+ * rollBack() itself fails; MySQL has already discarded the unfinished transaction,
+ * so that second error is ignored instead of ending the page with a fatal error.
+ */
+function rollback_quietly(PDO $pdo): void
+{
+    try {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+    } catch (PDOException $ex) {
+        // connection gone: nothing was committed
+    }
+}
+
+/**
+ * Write a refused access attempt to the server log (Apache error.log in XAMPP),
+ * with the user, the client address and what was asked for. Returns the line written.
+ */
+function log_denied(array $user, string $what): string
+{
+    $line = sprintf(
+        'IPTB-LSMS access denied: user %d (%s, %s, location %s) from %s tried to %s',
+        (int)($user['user_id'] ?? 0),
+        (string)($user['email'] ?? '?'),
+        (string)($user['role'] ?? '?'),
+        (string)($user['location_code'] ?? 'all'),
+        (string)($_SERVER['REMOTE_ADDR'] ?? 'cli'),
+        preg_replace('/[\x00-\x1F\x7F]/', '?', $what)   // no line breaks: one attempt is one log line
+    );
+    error_log($line);
+    return $line;
+}
+
+/**
+ * The posted fields as flat name => value pairs (items[0][qty] => '3'), so a form can be
+ * sent again from hidden inputs. Only text values are kept.
+ */
+function flatten_fields(array $in, string $prefix = ''): array
+{
+    $out = [];
+    foreach ($in as $k => $v) {
+        $name = $prefix === '' ? (string)$k : $prefix . '[' . $k . ']';
+        if (is_array($v)) {
+            $out += flatten_fields($v, $name);
+        } elseif (is_string($v)) {
+            $out[$name] = $v;
+        }
+    }
+    return $out;
 }

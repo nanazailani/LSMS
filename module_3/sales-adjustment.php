@@ -4,128 +4,44 @@
 // Stock is never written here: the triggers on sale_items and stock_adjustments change location_stock
 // (see database/iptb_lsms.sql).
 require __DIR__ . '/../includes/auth.php';
+require __DIR__ . '/functions.php';
 
 $me  = require_login('../');       // admin and staff can open Module 3
 $pdo = db_or_die();
+send_csp();                        // only scripts and styles with this response's nonce may run
+$nonce = csp_nonce();
+
+/**
+ * A sale of one of the $allowed locations, or null. Every edit, delete and view goes through this check,
+ * so a sale ID of another location finds nothing (SQAD SEC-1).
+ */
+function find_sale(PDO $pdo, int $id, array $allowed): ?array
+{
+    $st = $pdo->prepare('SELECT * FROM sales WHERE sale_id = ? AND location_id IN (' . marks($allowed) . ')');
+    $st->execute(array_merge([$id], $allowed));
+    return $st->fetch() ?: null;
+}
+
+/** A stock adjustment of one of the $allowed locations, or null. */
+function find_adj(PDO $pdo, int $id, array $allowed): ?array
+{
+    $st = $pdo->prepare(
+        'SELECT * FROM stock_adjustments WHERE adjustment_id = ? AND location_id IN (' . marks($allowed) . ')'
+    );
+    $st->execute(array_merge([$id], $allowed));
+    return $st->fetch() ?: null;
+}
 
 date_default_timezone_set('Asia/Kuala_Lumpur');
 $today = date('Y-m-d');
 
-const SHORT_NAMES = ['PHG' => 'Kuantan', 'KTN' => 'Kota Bharu'];
-const IMG_BASE    = '../module%201/';    // product images are uploaded by Module 1
-const NOIMG       = 'data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 60 80%22%3E%3Crect width=%2260%22 height=%2280%22 fill=%22%23f3f5f6%22/%3E%3Cpath d=%22M20 14h20l8 12v46a6 6 0 0 1-6 6H18a6 6 0 0 1-6-6V26z%22 fill=%22%23c9d1d8%22/%3E%3C/svg%3E';
-
-$locations = $pdo->query('SELECT location_id, location_code, location_name, address FROM locations WHERE is_active = 1 ORDER BY location_id')->fetchAll();
+$locations = $pdo->query(
+    'SELECT location_id, location_code, location_name, address FROM locations WHERE is_active = 1 ORDER BY location_id'
+)->fetchAll();
 $locById   = array_column($locations, null, 'location_id');
 $isAdmin   = $me['role'] === 'admin';
 // Locations this user may see and change. Checked on every request, not only hidden in the page.
 $allowed   = $isAdmin ? array_map('intval', array_column($locations, 'location_id')) : [(int)$me['location_id']];
-
-/** Keep only the list filters we know about. */
-function pick_filters(array $src): array
-{
-  $out = [];
-  foreach (['loc', 'tab', 'q', 'prod', 'from', 'to', 'q2', 'type'] as $k) {
-    if (isset($src[$k]) && is_string($src[$k]) && $src[$k] !== '') {
-      $out[$k] = $src[$k];
-    }
-  }
-  return $out;
-}
-function page_url(array $filters): string
-{
-  return 'sales-adjustment.php' . ($filters ? '?' . http_build_query($filters) : '');
-}
-/** The same filters with the tab to show after the redirect. */
-function with_tab(array $filters, string $tab): array
-{
-  unset($filters['tab']);
-  if ($tab === 'adj') {
-    $filters['tab'] = 'adj';
-  }
-  return $filters;
-}
-/** $hl: rows to highlight after the redirect (codes such as SAL-002, and "location:product" stock rows). */
-function flash_and_go(string $type, string $msg, array $filters, array $hl = []): void
-{
-  $_SESSION['flash'] = ['type' => $type, 'msg' => $msg, 'hl' => $hl];
-  header('Location: ' . page_url($filters));
-  exit;
-}
-/** "?,?,?" for an IN (...) list */
-function marks(array $a): string
-{
-  return implode(',', array_fill(0, count($a), '?'));
-}
-function find_sale(PDO $pdo, int $id, array $allowed): ?array
-{
-  $st = $pdo->prepare('SELECT * FROM sales WHERE sale_id = ? AND location_id IN (' . marks($allowed) . ')');
-  $st->execute(array_merge([$id], $allowed));
-  return $st->fetch() ?: null;
-}
-function find_adj(PDO $pdo, int $id, array $allowed): ?array
-{
-  $st = $pdo->prepare('SELECT * FROM stock_adjustments WHERE adjustment_id = ? AND location_id IN (' . marks($allowed) . ')');
-  $st->execute(array_merge([$id], $allowed));
-  return $st->fetch() ?: null;
-}
-/** product_id => SKU */
-function sku_map(PDO $pdo): array
-{
-  return array_column($pdo->query('SELECT product_id, sku FROM products')->fetchAll(), 'sku', 'product_id');
-}
-/** +3, −2 (with a real minus sign) */
-function signed(int $n): string
-{
-  return $n > 0 ? '+' . $n : ($n < 0 ? '−' . -$n : '0');
-}
-/** "LUB-001 +2, LUB-003 −5" */
-function stock_text(array $delta, array $skus): string
-{
-  $out = [];
-  foreach ($delta as $pid => $d) {
-    if ($d !== 0) {
-      $out[] = ($skus[$pid] ?? '?') . ' ' . signed($d);
-    }
-  }
-  return implode(', ', $out);
-}
-/** The posted form values that are sent back to the dialog after a validation error. */
-function old_input(array $post): array
-{
-  $out = [];
-  foreach (['action', 'sale_id', 'sale_date', 'location_id', 'adj_date', 'reason', 'product_id', 'qty', 'note', 'count_date'] as $k) {
-    if (isset($post[$k]) && is_string($post[$k])) {
-      $out[$k] = $post[$k];
-    }
-  }
-  $out['items'] = [];
-  foreach ((array)($post['items'] ?? []) as $r) {
-    if (is_array($r)) {
-      $out['items'][] = ['product_id' => in_str($r['product_id'] ?? ''), 'qty' => in_str($r['qty'] ?? '')];
-    }
-  }
-  foreach (['counts', 'remarks'] as $k) {
-    $out[$k] = [];
-    foreach ((array)($post[$k] ?? []) as $pid => $val) {
-      if (is_string($val) && preg_match('/^\d{1,9}$/', (string)$pid)) {
-        $out[$k][(string)$pid] = $val;
-      }
-    }
-    $out[$k] = (object)$out[$k];       // always a JSON object, keyed by product id
-  }
-  return $out;
-}
-function loc_short(array $locById, int $id): string
-{
-  $c = $locById[$id]['location_code'] ?? '';
-  return SHORT_NAMES[$c] ?? $c;
-}
-/** Error from a database trigger (SIGNAL 45000), e.g. "Stock would drop below 0". */
-function trigger_msg(PDOException $ex, string $fallback): ?string
-{
-  return $ex->getCode() === '45000' ? (string)($ex->errorInfo[2] ?? $fallback) : null;
-}
 
 $filters = pick_filters($_GET);
 $flash = $_SESSION['flash'] ?? null;
@@ -135,271 +51,325 @@ $hl = $flash['hl'] ?? [];
 $reopen = null;     // a dialog to open again with the posted values and the error messages
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-  if (!csrf_ok()) {
-    http_response_code(400);
-    echo 'Invalid request. Go back, reload the page and try again.';
-    exit;
-  }
-  $action  = (string)($_POST['action'] ?? '');
-  $toSales = with_tab($filters, 'sales');
-  $toAdj   = with_tab($filters, 'adj');
-
-  // ---------- Sale: add or edit (the triggers on sale_items take the units out of stock) ----------
-  if ($action === 'sale_create' || $action === 'sale_update') {
-    $editing  = null;
-    $fixedLoc = null;
-    $old      = [];           // product_id => ['qty', 'price'] already on the sale
-    if ($action === 'sale_update') {
-      $sale = find_sale($pdo, (int)($_POST['sale_id'] ?? 0), $allowed);
-      if ($sale === null) {
-        flash_and_go('error', 'That sale no longer exists.', $toSales);
-      }
-      $editing  = (int)$sale['sale_id'];
-      $fixedLoc = (int)$sale['location_id'];       // the location of a sale cannot change
-      $st = $pdo->prepare('SELECT product_id, quantity, unit_price FROM sale_items WHERE sale_id = ?');
-      $st->execute([$editing]);
-      foreach ($st as $r) {
-        $old[(int)$r['product_id']] = ['qty' => (int)$r['quantity'], 'price' => (float)$r['unit_price']];
-      }
+    if (!csrf_ok()) {
+        http_response_code(400);
+        echo 'Invalid request. Go back, reload the page and try again.';
+        exit;
     }
-    [$errors, $v] = validate_sale($pdo, $_POST, $allowed, $fixedLoc, array_keys($old), $today);
+    $action  = (string)($_POST['action'] ?? '');
+    $toSales = with_tab($filters, 'sales');
+    $toAdj   = with_tab($filters, 'adj');
 
-    if (!$errors) {
-      try {
-        $pdo->beginTransaction();
-        $new    = $v['items'];                     // product_id => qty
-        $oldQty = array_map(fn($o) => $o['qty'], $old);
-        $skus   = sku_map($pdo);
-        $stock  = lock_stock($pdo, $v['location_id'], array_merge(array_keys($new), array_keys($old)));
-        $m = check_sale_stock($stock, $new, $oldQty, $skus, loc_short($locById, $v['location_id']));
-        if ($m !== null) {
-          $pdo->rollBack();
-          $errors['items'] = $m;
-        } else {
-          // price per pack at the time of sale: a line already on the sale keeps its price, a new line uses today's price
-          $price = array_map('floatval', array_column($pdo->query('SELECT product_id, selling_price FROM products')->fetchAll(), 'selling_price', 'product_id'));
-          if ($editing === null) {
-            $pdo->prepare('INSERT INTO sales (location_id, sale_date, recorded_by) VALUES (?,?,?)')
-              ->execute([$v['location_id'], $v['sale_date'], $me['user_id']]);
-            $id = (int)$pdo->lastInsertId();
-          } else {
-            $id = $editing;
-            $pdo->prepare('UPDATE sales SET sale_date = ? WHERE sale_id = ?')->execute([$v['sale_date'], $id]);
-            // lines removed first, so their units are back on the shelf before the others are taken
-            $delSt = $pdo->prepare('DELETE FROM sale_items WHERE sale_id = ? AND product_id = ?');
-            foreach ($old as $pid => $o) {
-              if (!isset($new[$pid])) {
-                $delSt->execute([$id, $pid]);
-              }
+    // Staff forms never send a location (it is always their own). A location in a staff request was added
+    // by hand, so the request is refused and logged instead of being quietly moved to their location.
+    $postedLoc = $_POST['location_id'] ?? null;
+    $foreignLoc = $postedLoc !== null
+        && (!is_string($postedLoc) || ($postedLoc !== '' && $postedLoc !== (string)$me['location_id']));
+    if (!$isAdmin && $foreignLoc) {
+        log_denied($me, $action . ' at location ' . (is_string($postedLoc) ? substr($postedLoc, 0, 20) : '(not text)'));
+        flash_and_go('error', 'Access denied: you can only record sales and adjustments at '
+            . loc_short($locById, (int)$me['location_id']) . '.', $action === 'sale_create' ? $toSales : $toAdj);
+    }
+
+    // ---------- Sale: add or edit (the triggers on sale_items take the units out of stock) ----------
+    if ($action === 'sale_create' || $action === 'sale_update') {
+        $editing  = null;
+        $fixedLoc = null;
+        $old      = [];           // product_id => ['qty', 'price'] already on the sale
+        if ($action === 'sale_update') {
+            $sale = find_sale($pdo, (int)($_POST['sale_id'] ?? 0), $allowed);
+            if ($sale === null) {
+                $msg = not_found_msg($pdo, $me, 'sale', (int)($_POST['sale_id'] ?? 0), 'edit');
+                flash_and_go('error', $msg, $toSales);
             }
-          }
-          $ins = $pdo->prepare('INSERT INTO sale_items (sale_id, product_id, quantity, unit_price) VALUES (?,?,?,?)');
-          $upd = $pdo->prepare('UPDATE sale_items SET quantity = ? WHERE sale_id = ? AND product_id = ?');
-          // lines that give units back go first, then the lines that take more
-          uksort($new, fn($a, $b) => ($new[$a] - ($oldQty[$a] ?? 0)) <=> ($new[$b] - ($oldQty[$b] ?? 0)));
-          foreach ($new as $pid => $q) {
-            if (isset($old[$pid])) {
-              if ($q !== $old[$pid]['qty']) {
-                $upd->execute([$q, $id, $pid]);
-              }
-            } else {
-              $ins->execute([$id, $pid, $q, $price[$pid] ?? 0]);
+            $editing  = (int)$sale['sale_id'];
+            $fixedLoc = (int)$sale['location_id'];       // the location of a sale cannot change
+            $st = $pdo->prepare('SELECT product_id, quantity, unit_price FROM sale_items WHERE sale_id = ?');
+            $st->execute([$editing]);
+            foreach ($st as $r) {
+                $old[(int)$r['product_id']] = ['qty' => (int)$r['quantity'], 'price' => (float)$r['unit_price']];
             }
-          }
-          $pdo->commit();
+        }
+        [$errors, $v] = validate_sale($pdo, $_POST, $allowed, $fixedLoc, array_keys($old), $today);
 
-          // net stock change per product: old quantity goes back, new quantity comes out
-          $delta = [];
-          foreach ($new as $pid => $q) {
-            $delta[$pid] = ($oldQty[$pid] ?? 0) - $q;
-          }
-          foreach ($oldQty as $pid => $q) {
-            if (!isset($new[$pid])) {
-              $delta[$pid] = $q;
+        if (!$errors) {
+            try {
+                $pdo->beginTransaction();
+                $new    = $v['items'];                     // product_id => qty
+                $oldQty = array_map(fn($o) => $o['qty'], $old);
+                $skus   = sku_map($pdo);
+                $stock  = lock_stock($pdo, $v['location_id'], array_merge(array_keys($new), array_keys($old)));
+                $m = check_sale_stock($stock, $new, $oldQty, $skus, loc_short($locById, $v['location_id']));
+                if ($m !== null) {
+                    $pdo->rollBack();
+                    $errors['items'] = $m;
+                } else {
+                    // price per pack at the time of sale: a line already on the sale keeps its price,
+                    // a new line uses today's price
+                    $prices = $pdo->query('SELECT product_id, selling_price FROM products')->fetchAll();
+                    $price  = array_map('floatval', array_column($prices, 'selling_price', 'product_id'));
+                    if ($editing === null) {
+                        $pdo->prepare('INSERT INTO sales (location_id, sale_date, recorded_by) VALUES (?,?,?)')
+                            ->execute([$v['location_id'], $v['sale_date'], $me['user_id']]);
+                        $id = (int)$pdo->lastInsertId();
+                    } else {
+                        $id = $editing;
+                        $pdo->prepare('UPDATE sales SET sale_date = ? WHERE sale_id = ?')
+                            ->execute([$v['sale_date'], $id]);
+                        // lines removed first, so their units are back on the shelf before the others are taken
+                        $delSt = $pdo->prepare('DELETE FROM sale_items WHERE sale_id = ? AND product_id = ?');
+                        foreach ($old as $pid => $o) {
+                            if (!isset($new[$pid])) {
+                                $delSt->execute([$id, $pid]);
+                            }
+                        }
+                    }
+                    $ins = $pdo->prepare(
+                        'INSERT INTO sale_items (sale_id, product_id, quantity, unit_price) VALUES (?,?,?,?)'
+                    );
+                    $upd = $pdo->prepare('UPDATE sale_items SET quantity = ? WHERE sale_id = ? AND product_id = ?');
+                    // lines that give units back go first, then the lines that take more
+                    uksort($new, fn($a, $b) => ($new[$a] - ($oldQty[$a] ?? 0)) <=> ($new[$b] - ($oldQty[$b] ?? 0)));
+                    foreach ($new as $pid => $q) {
+                        if (isset($old[$pid])) {
+                            if ($q !== $old[$pid]['qty']) {
+                                $upd->execute([$q, $id, $pid]);
+                            }
+                        } else {
+                            $ins->execute([$id, $pid, $q, $price[$pid] ?? 0]);
+                        }
+                    }
+                    $pdo->commit();
+
+                    // net stock change per product: old quantity goes back, new quantity comes out
+                    $delta = [];
+                    foreach ($new as $pid => $q) {
+                        $delta[$pid] = ($oldQty[$pid] ?? 0) - $q;
+                    }
+                    foreach ($oldQty as $pid => $q) {
+                        if (!isset($new[$pid])) {
+                            $delta[$pid] = $q;
+                        }
+                    }
+                    ksort($delta);
+                    $code = doc_code('SAL', $id);
+                    $hlRows = [$code];
+                    foreach ($delta as $pid => $d) {
+                        if ($d !== 0) {
+                            $hlRows[] = $v['location_id'] . ':' . $pid;
+                        }
+                    }
+                    $txt = stock_text($delta, $skus);
+                    flash_and_go(
+                        'ok',
+                        'Sale ' . $code . ($editing === null ? ' saved' : ' updated')
+                            . ' at ' . loc_short($locById, $v['location_id'])
+                            . ($txt !== '' ? '. Stock: ' . $txt : '. Stock unchanged'),
+                        $toSales,
+                        $hlRows
+                    );
+                }
+            } catch (PDOException $ex) {
+                rollback_quietly($pdo);
+                if (($m = trigger_msg($ex, 'Stock would drop below 0.')) !== null) {
+                    $errors['items'] = $m;
+                } else {
+                    // e.g. the connection was lost: nothing was committed. Show the form again with what was typed.
+                    error_log('IPTB-LSMS sale save error: ' . $ex->getMessage());
+                    $pdo = reconnect_or_retry('sale', $toSales);
+                    $errors['form'] = 'The sale could not be saved. Try again.';
+                }
             }
-          }
-          ksort($delta);
-          $code = doc_code('SAL', $id);
-          $hlRows = [$code];
-          foreach ($delta as $pid => $d) {
-            if ($d !== 0) {
-              $hlRows[] = $v['location_id'] . ':' . $pid;
+        }
+        $reopen = ['dlg' => 'dSale', 'values' => old_input($_POST), 'errors' => $errors];
+    }
+
+    // ---------- Sale: delete (its units go back to stock) ----------
+    if ($action === 'sale_delete') {
+        $sale = find_sale($pdo, (int)($_POST['sale_id'] ?? 0), $allowed);
+        if ($sale === null) {
+            flash_and_go('error', not_found_msg($pdo, $me, 'sale', (int)($_POST['sale_id'] ?? 0), 'delete'), $toSales);
+        }
+        $id   = (int)$sale['sale_id'];
+        $loc  = (int)$sale['location_id'];
+        $code = doc_code('SAL', $id);
+        try {
+            $pdo->beginTransaction();
+            $st = $pdo->prepare('SELECT product_id, quantity FROM sale_items WHERE sale_id = ? ORDER BY product_id');
+            $st->execute([$id]);
+            $delta = array_map('intval', array_column($st->fetchAll(), 'quantity', 'product_id'));
+            // the lines are deleted one by one so trg_si_ad returns each to stock, then the empty sale is removed
+            $pdo->prepare('DELETE FROM sale_items WHERE sale_id = ?')->execute([$id]);
+            $pdo->prepare('DELETE FROM sales WHERE sale_id = ?')->execute([$id]);
+            $pdo->commit();
+
+            $hlRows = [];
+            foreach ($delta as $pid => $d) {
+                $hlRows[] = $loc . ':' . $pid;
             }
-          }
-          $txt = stock_text($delta, $skus);
-          flash_and_go(
-            'ok',
-            'Sale ' . $code . ($editing === null ? ' saved' : ' updated') . ' at ' . loc_short($locById, $v['location_id'])
-              . ($txt !== '' ? '. Stock: ' . $txt : '. Stock unchanged'),
-            $toSales,
-            $hlRows
-          );
+            $txt = stock_text($delta, sku_map($pdo));
+            $msg = 'Sale ' . $code . ' deleted' . ($txt !== '' ? '. Stock: ' . $txt : '');
+            flash_and_go('ok', $msg, $toSales, $hlRows);
+        } catch (PDOException $ex) {
+            rollback_quietly($pdo);
+            error_log('IPTB-LSMS sale delete error: ' . $ex->getMessage());
+            flash_and_go('error', $code . ' could not be deleted. Try again.', $toSales);
         }
-      } catch (PDOException $ex) {
-        if ($pdo->inTransaction()) {
-          $pdo->rollBack();
-        }
-        if (($m = trigger_msg($ex, 'Stock would drop below 0.')) !== null) {
-          $errors['items'] = $m;
-        } else {
-          error_log('IPTB-LSMS sale save error: ' . $ex->getMessage());
-          flash_and_go('error', 'The sale could not be saved. Try again.', $toSales);
-        }
-      }
     }
-    $reopen = ['dlg' => 'dSale', 'values' => old_input($_POST), 'errors' => $errors];
-  }
 
-  // ---------- Sale: delete (its units go back to stock) ----------
-  if ($action === 'sale_delete') {
-    $sale = find_sale($pdo, (int)($_POST['sale_id'] ?? 0), $allowed);
-    if ($sale === null) {
-      flash_and_go('error', 'That sale no longer exists.', $toSales);
-    }
-    $id   = (int)$sale['sale_id'];
-    $loc  = (int)$sale['location_id'];
-    $code = doc_code('SAL', $id);
-    try {
-      $pdo->beginTransaction();
-      $st = $pdo->prepare('SELECT product_id, quantity FROM sale_items WHERE sale_id = ? ORDER BY product_id');
-      $st->execute([$id]);
-      $delta = array_map('intval', array_column($st->fetchAll(), 'quantity', 'product_id'));
-      // the lines are deleted one by one so trg_si_ad returns each to stock, then the empty sale is removed
-      $pdo->prepare('DELETE FROM sale_items WHERE sale_id = ?')->execute([$id]);
-      $pdo->prepare('DELETE FROM sales WHERE sale_id = ?')->execute([$id]);
-      $pdo->commit();
-
-      $hlRows = [];
-      foreach ($delta as $pid => $d) {
-        $hlRows[] = $loc . ':' . $pid;
-      }
-      $txt = stock_text($delta, sku_map($pdo));
-      flash_and_go('ok', 'Sale ' . $code . ' deleted' . ($txt !== '' ? '. Stock: ' . $txt : ''), $toSales, $hlRows);
-    } catch (PDOException $ex) {
-      if ($pdo->inTransaction()) {
-        $pdo->rollBack();
-      }
-      error_log('IPTB-LSMS sale delete error: ' . $ex->getMessage());
-      flash_and_go('error', $code . ' could not be deleted. Try again.', $toSales);
-    }
-  }
-
-  // ---------- Damaged / expired: record a write-off ----------
-  if ($action === 'adj_create') {
-    [$errors, $v] = validate_writeoff($pdo, $_POST, $allowed, $today);
-    if (!$errors) {
-      try {
-        $pdo->beginTransaction();
-        $have = lock_stock($pdo, $v['location_id'], [$v['product_id']])[$v['product_id']];
-        if ($v['qty'] > $have) {
-          $pdo->rollBack();
-          $errors['qty'] = 'Only ' . units_text($have) . ' of ' . $v['sku'] . ' ' . ($have === 1 ? 'is' : 'are') . ' in stock at '
-            . loc_short($locById, $v['location_id']) . '. Reduce the quantity.';
-        } else {
-          // trg_adj_bi stores the quantity as a negative change and trg_adj_ai takes it out of stock
-          $pdo->prepare('INSERT INTO stock_adjustments (location_id, product_id, adjustment_date, adjustment_type, quantity_change, note, adjusted_by)
-                         VALUES (?,?,?,?,?,?,?)')
-            ->execute([$v['location_id'], $v['product_id'], $v['adj_date'], $v['reason'], -$v['qty'], $v['note'], $me['user_id']]);
-          $id = (int)$pdo->lastInsertId();
-          $pdo->commit();
-          $code = doc_code('ADJ', $id);
-          flash_and_go('ok', $code . ' saved (' . ADJ_TYPES[$v['reason']] . ', ' . loc_short($locById, $v['location_id']) . '). Stock: '
-            . $v['sku'] . ' ' . signed(-$v['qty']), $toAdj, [$code, $v['location_id'] . ':' . $v['product_id']]);
-        }
-      } catch (PDOException $ex) {
-        if ($pdo->inTransaction()) {
-          $pdo->rollBack();
-        }
-        if (($m = trigger_msg($ex, 'Stock would drop below 0.')) !== null) {
-          $errors['qty'] = $m;
-        } else {
-          error_log('IPTB-LSMS adjustment save error: ' . $ex->getMessage());
-          flash_and_go('error', 'The adjustment could not be saved. Try again.', $toAdj);
-        }
-      }
-    }
-    $reopen = ['dlg' => 'dAdj', 'values' => old_input($_POST), 'errors' => $errors];
-  }
-
-  // ---------- Damaged / expired: delete (the units go back to stock). Count variances are kept. ----------
-  if ($action === 'adj_delete') {
-    $adj = find_adj($pdo, (int)($_POST['adjustment_id'] ?? 0), $allowed);
-    if ($adj === null) {
-      flash_and_go('error', 'That adjustment no longer exists.', $toAdj);
-    }
-    $code = doc_code('ADJ', (int)$adj['adjustment_id']);
-    if ($adj['adjustment_type'] === 'count') {
-      flash_and_go('error', 'Count variances cannot be deleted. Enter a new physical count to correct the balance.', $toAdj);
-    }
-    try {
-      $pdo->prepare('DELETE FROM stock_adjustments WHERE adjustment_id = ?')->execute([$adj['adjustment_id']]);   // trg_adj_ad returns the units
-      $pid = (int)$adj['product_id'];
-      flash_and_go('ok', $code . ' deleted. Stock: ' . stock_text([$pid => -(int)$adj['quantity_change']], sku_map($pdo)),
-        $toAdj, [$adj['location_id'] . ':' . $pid]);
-    } catch (PDOException $ex) {
-      if (($m = trigger_msg($ex, 'Cannot delete the adjustment.')) !== null) {
-        flash_and_go('error', $m, $toAdj);
-      }
-      error_log('IPTB-LSMS adjustment delete error: ' . $ex->getMessage());
-      flash_and_go('error', $code . ' could not be deleted. Try again.', $toAdj);
-    }
-  }
-
-  // ---------- Physical count: record a count variance for every product that differs ----------
-  if ($action === 'count_confirm') {
-    [$errors, $v] = validate_count($pdo, $_POST, $allowed, $today);
-    if (!$errors) {
-      try {
-        $pdo->beginTransaction();
-        $skus  = sku_map($pdo);
-        $stock = lock_stock($pdo, $v['location_id'], array_keys($v['lines']));
-        [$msgs, $bad] = check_count_lines($v['lines'], $stock, $skus);
-        if ($msgs) {
-          $pdo->rollBack();
-          $errors['items'] = $msgs;
-          $errors['bad']   = $bad;
-        } else {
-          // trg_adj_bi saves the system balance and the variance; trg_adj_ai sets the stock to the count
-          $ins = $pdo->prepare("INSERT INTO stock_adjustments (location_id, product_id, adjustment_date, adjustment_type, physical_count, note, adjusted_by)
-                                VALUES (?,?,?,'count',?,?,?)");
-          $delta  = [];
-          $hlRows = [];
-          foreach ($v['lines'] as $pid => $l) {
-            $d = $l['count'] - $stock[$pid];
-            if ($d === 0) {
-              continue;                        // matches the system balance: nothing to record
+    // ---------- Damaged / expired: record a write-off ----------
+    if ($action === 'adj_create') {
+        [$errors, $v] = validate_writeoff($pdo, $_POST, $allowed, $today);
+        if (!$errors) {
+            try {
+                $pdo->beginTransaction();
+                $have = lock_stock($pdo, $v['location_id'], [$v['product_id']])[$v['product_id']];
+                if ($v['qty'] > $have) {
+                    $pdo->rollBack();
+                    $errors['qty'] = 'Only ' . units_text($have) . ' of ' . $v['sku'] . ' '
+                        . ($have === 1 ? 'is' : 'are') . ' in stock at '
+                        . loc_short($locById, $v['location_id']) . '. Reduce the quantity.';
+                } else {
+                    // trg_adj_bi stores the quantity as a negative change and trg_adj_ai takes it out of stock
+                    $pdo->prepare(
+                        'INSERT INTO stock_adjustments (location_id, product_id, adjustment_date, adjustment_type,
+                                                        quantity_change, note, adjusted_by)
+                         VALUES (?,?,?,?,?,?,?)'
+                    )->execute([
+                        $v['location_id'], $v['product_id'], $v['adj_date'], $v['reason'],
+                        -$v['qty'], $v['note'], $me['user_id'],
+                    ]);
+                    $id = (int)$pdo->lastInsertId();
+                    $pdo->commit();
+                    $code = doc_code('ADJ', $id);
+                    $msg = $code . ' saved (' . ADJ_TYPES[$v['reason']] . ', ' . loc_short($locById, $v['location_id'])
+                        . '). Stock: ' . $v['sku'] . ' ' . signed(-$v['qty']);
+                    flash_and_go('ok', $msg, $toAdj, [$code, $v['location_id'] . ':' . $v['product_id']]);
+                }
+            } catch (PDOException $ex) {
+                rollback_quietly($pdo);
+                if (($m = trigger_msg($ex, 'Stock would drop below 0.')) !== null) {
+                    $errors['qty'] = $m;
+                } else {
+                    error_log('IPTB-LSMS adjustment save error: ' . $ex->getMessage());
+                    $pdo = reconnect_or_retry('adjustment', $toAdj);
+                    $errors['form'] = 'The adjustment could not be saved. Try again.';
+                }
             }
-            $ins->execute([$v['location_id'], $pid, $v['count_date'], $l['count'], $l['remark'], $me['user_id']]);
-            $delta[$pid] = $d;
-            $hlRows[] = doc_code('ADJ', (int)$pdo->lastInsertId());
-            $hlRows[] = $v['location_id'] . ':' . $pid;
-          }
-          $pdo->commit();
-          $where = loc_short($locById, $v['location_id']);
-          $n = count($v['lines']);
-          flash_and_go('ok', $delta
-            ? 'Count at ' . $where . ' confirmed. ' . count($delta) . ' product' . (count($delta) === 1 ? '' : 's') . ' adjusted: ' . stock_text($delta, $skus)
-            : 'Count at ' . $where . ' confirmed. ' . ($n === 1 ? 'The counted product matches' : 'All ' . $n . ' counted products match') . ' the system balance.',
-            $toAdj, $hlRows);
         }
-      } catch (PDOException $ex) {
-        if ($pdo->inTransaction()) {
-          $pdo->rollBack();
-        }
-        if (($m = trigger_msg($ex, 'The count could not be saved.')) !== null) {
-          $errors['items'] = [$m];
-        } else {
-          error_log('IPTB-LSMS count save error: ' . $ex->getMessage());
-          flash_and_go('error', 'The count could not be saved. Try again.', $toAdj);
-        }
-      }
+        $reopen = ['dlg' => 'dAdj', 'values' => old_input($_POST), 'errors' => $errors];
     }
-    $reopen = ['dlg' => 'count', 'values' => old_input($_POST), 'errors' => $errors];
-  }
+
+    // ---------- Damaged / expired: delete (the units go back to stock). Count variances are kept. ----------
+    if ($action === 'adj_delete') {
+        $adj = find_adj($pdo, (int)($_POST['adjustment_id'] ?? 0), $allowed);
+        if ($adj === null) {
+            $msg = not_found_msg($pdo, $me, 'adj', (int)($_POST['adjustment_id'] ?? 0), 'delete');
+            flash_and_go('error', $msg, $toAdj);
+        }
+        $code = doc_code('ADJ', (int)$adj['adjustment_id']);
+        if ($adj['adjustment_type'] === 'count') {
+            $msg = 'Count variances cannot be deleted. Enter a new physical count to correct the balance.';
+            flash_and_go('error', $msg, $toAdj);
+        }
+        try {
+            // trg_adj_ad returns the units
+            $pdo->prepare('DELETE FROM stock_adjustments WHERE adjustment_id = ?')->execute([$adj['adjustment_id']]);
+            $pid = (int)$adj['product_id'];
+            $msg = $code . ' deleted. Stock: ' . stock_text([$pid => -(int)$adj['quantity_change']], sku_map($pdo));
+            flash_and_go('ok', $msg, $toAdj, [$adj['location_id'] . ':' . $pid]);
+        } catch (PDOException $ex) {
+            if (($m = trigger_msg($ex, 'Cannot delete the adjustment.')) !== null) {
+                flash_and_go('error', $m, $toAdj);
+            }
+            error_log('IPTB-LSMS adjustment delete error: ' . $ex->getMessage());
+            flash_and_go('error', $code . ' could not be deleted. Try again.', $toAdj);
+        }
+    }
+
+    // ---------- Physical count: record a count variance for every product that differs ----------
+    if ($action === 'count_confirm') {
+        [$errors, $v] = validate_count($pdo, $_POST, $allowed, $today);
+        if (!$errors) {
+            try {
+                $pdo->beginTransaction();
+                $skus  = sku_map($pdo);
+                $stock = lock_stock($pdo, $v['location_id'], array_keys($v['lines']));
+                [$msgs, $bad] = check_count_lines($v['lines'], $stock, $skus);
+                if ($msgs) {
+                    $pdo->rollBack();
+                    $errors['items'] = $msgs;
+                    $errors['bad']   = $bad;
+                } else {
+                    // trg_adj_bi saves the system balance and the variance; trg_adj_ai sets the stock to the count
+                    $ins = $pdo->prepare(
+                        "INSERT INTO stock_adjustments (location_id, product_id, adjustment_date, adjustment_type,
+                                                        physical_count, note, adjusted_by)
+                         VALUES (?,?,?,'count',?,?,?)"
+                    );
+                    $delta  = [];
+                    $hlRows = [];
+                    foreach ($v['lines'] as $pid => $l) {
+                        $d = $l['count'] - $stock[$pid];
+                        if ($d === 0) {
+                            continue;                        // matches the system balance: nothing to record
+                        }
+                        $ins->execute(
+                            [$v['location_id'], $pid, $v['count_date'], $l['count'], $l['remark'], $me['user_id']]
+                        );
+                        $delta[$pid] = $d;
+                        $hlRows[] = doc_code('ADJ', (int)$pdo->lastInsertId());
+                        $hlRows[] = $v['location_id'] . ':' . $pid;
+                    }
+                    $pdo->commit();
+                    $where = loc_short($locById, $v['location_id']);
+                    $n = count($v['lines']);
+                    $msg = 'Count at ' . $where . ' confirmed. ';
+                    if ($delta) {
+                        $msg .= count($delta) . ' product' . (count($delta) === 1 ? '' : 's')
+                            . ' adjusted: ' . stock_text($delta, $skus);
+                    } else {
+                        $msg .= ($n === 1 ? 'The counted product matches' : 'All ' . $n . ' counted products match')
+                            . ' the system balance.';
+                    }
+                    flash_and_go('ok', $msg, $toAdj, $hlRows);
+                }
+            } catch (PDOException $ex) {
+                rollback_quietly($pdo);
+                if (($m = trigger_msg($ex, 'The count could not be saved.')) !== null) {
+                    $errors['items'] = [$m];
+                } else {
+                    error_log('IPTB-LSMS count save error: ' . $ex->getMessage());
+                    $pdo = reconnect_or_retry('count', $toAdj);
+                    $errors['items'] = ['The count could not be saved. Try again.'];
+                }
+            }
+        }
+        $reopen = ['dlg' => 'count', 'values' => old_input($_POST), 'errors' => $errors];
+    }
 }
 
 // ---------- Read: sales, adjustments and stock for the locations in view ----------
 $codes = array_column($locations, 'location_code');
+// staff always see only their own location; asking for another one in the address is refused and logged
+if (!$isAdmin && isset($filters['loc']) && $filters['loc'] !== (string)$me['location_code']) {
+    log_denied($me, 'view location ' . substr($filters['loc'], 0, 20) . ' with ?loc=');
+    $flash ??= [
+        'type' => 'error',
+        'msg'  => 'Access denied: you can only see ' . loc_short($locById, (int)$me['location_id']) . '.',
+    ];
+}
+
+// ?sale=12 in the address opens that sale's invoice. A sale of another location is refused and logged.
+$viewSale = null;
+if (isset($_GET['sale'])) {
+    $sid = is_string($_GET['sale']) && preg_match('/^\d{1,9}$/', $_GET['sale']) ? (int)$_GET['sale'] : 0;
+    if ($sid > 0 && find_sale($pdo, $sid, $allowed) !== null) {
+        $viewSale = $sid;
+    } else {
+        $flash ??= ['type' => 'error', 'msg' => not_found_msg($pdo, $me, 'sale', $sid, 'view', true)];
+    }
+}
 $loc   = $isAdmin && isset($filters['loc']) && in_array($filters['loc'], $codes, true) ? $filters['loc'] : '';
 $scope = $loc !== '' ? [(int)array_column($locations, 'location_id', 'location_code')[$loc]] : $allowed;
 $many  = count($scope) > 1;          // show the Location column
@@ -411,7 +381,7 @@ $products    = array_values(array_filter($allProducts, fn($p) => (int)$p['is_act
 
 $tab = ($filters['tab'] ?? '') === 'adj' ? 'adj' : 'sales';
 if ($reopen !== null) {
-  $tab = $reopen['dlg'] === 'dSale' ? 'sales' : 'adj';
+    $tab = $reopen['dlg'] === 'dSale' ? 'sales' : 'adj';
 }
 
 // sales filters
@@ -424,46 +394,48 @@ $badRange = $from !== '' && $to !== '' && $from > $to;
 $q2    = isset($filters['q2']) ? trim($filters['q2']) : '';
 $fType = isset(ADJ_TYPES[$filters['type'] ?? '']) ? $filters['type'] : '';
 
-function pname(array $p): string
-{
-  return $p['brand'] . ' ' . $p['product_name'];
-}
-
 $st = $pdo->prepare(
-  "SELECT s.sale_id, s.location_id, s.sale_date, l.location_code
-     FROM sales s JOIN locations l ON l.location_id = s.location_id
-    WHERE s.location_id IN ($in)
-    ORDER BY s.sale_date DESC, s.sale_id DESC"
+    "SELECT s.sale_id, s.location_id, s.sale_date, l.location_code
+         FROM sales s JOIN locations l ON l.location_id = s.location_id
+        WHERE s.location_id IN ($in)
+        ORDER BY s.sale_date DESC, s.sale_id DESC"
 );
 $st->execute($scope);
 $sales = $st->fetchAll();
 $sLines = [];
-$st = $pdo->prepare("SELECT i.sale_id, i.product_id, i.quantity, i.unit_price FROM sale_items i
-                       JOIN sales s ON s.sale_id = i.sale_id WHERE s.location_id IN ($in) ORDER BY i.sale_item_id");
+$st = $pdo->prepare(
+    "SELECT i.sale_id, i.product_id, i.quantity, i.unit_price
+       FROM sale_items i JOIN sales s ON s.sale_id = i.sale_id
+      WHERE s.location_id IN ($in) ORDER BY i.sale_item_id"
+);
 $st->execute($scope);
 foreach ($st as $r) {
-  $sLines[(int)$r['sale_id']][] = ['product_id' => (int)$r['product_id'], 'qty' => (int)$r['quantity'], 'price' => (float)$r['unit_price']];
+    $sLines[(int)$r['sale_id']][] = [
+        'product_id' => (int)$r['product_id'],
+        'qty'        => (int)$r['quantity'],
+        'price'      => (float)$r['unit_price'],
+    ];
 }
 foreach ($sales as &$s) {
-  $s['code']  = doc_code('SAL', (int)$s['sale_id']);
-  $s['items'] = $sLines[(int)$s['sale_id']] ?? [];
-  $s['units'] = array_sum(array_column($s['items'], 'qty'));
-  $s['total'] = array_sum(array_map(fn($i) => $i['qty'] * $i['price'], $s['items']));
+    $s['code']  = doc_code('SAL', (int)$s['sale_id']);
+    $s['items'] = $sLines[(int)$s['sale_id']] ?? [];
+    $s['units'] = array_sum(array_column($s['items'], 'qty'));
+    $s['total'] = array_sum(array_map(fn($i) => $i['qty'] * $i['price'], $s['items']));
 }
 unset($s);
 
 $st = $pdo->prepare(
-  "SELECT a.adjustment_id, a.location_id, a.product_id, a.adjustment_date, a.adjustment_type,
-          a.system_count, a.physical_count, a.quantity_change, a.note, l.location_code
-     FROM stock_adjustments a JOIN locations l ON l.location_id = a.location_id
-    WHERE a.location_id IN ($in)
-    ORDER BY a.adjustment_date DESC, a.adjustment_id DESC"
+    "SELECT a.adjustment_id, a.location_id, a.product_id, a.adjustment_date, a.adjustment_type,
+                    a.system_count, a.physical_count, a.quantity_change, a.note, l.location_code
+         FROM stock_adjustments a JOIN locations l ON l.location_id = a.location_id
+        WHERE a.location_id IN ($in)
+        ORDER BY a.adjustment_date DESC, a.adjustment_id DESC"
 );
 $st->execute($scope);
 $adjs = $st->fetchAll();
 foreach ($adjs as &$a) {
-  $a['code'] = doc_code('ADJ', (int)$a['adjustment_id']);
-  $a['p']    = $prodById[(int)$a['product_id']];
+    $a['code'] = doc_code('ADJ', (int)$a['adjustment_id']);
+    $a['p']    = $prodById[(int)$a['product_id']];
 }
 unset($a);
 
@@ -473,125 +445,103 @@ $sValue = array_sum(array_column($sales, 'total'));
 $aLost  = 0;
 $aNet   = 0;
 foreach ($adjs as $a) {
-  if ($a['adjustment_type'] === 'count') {
-    $aNet += (int)$a['quantity_change'];
-  } else {
-    $aLost -= (int)$a['quantity_change'];
-  }
+    if ($a['adjustment_type'] === 'count') {
+        $aNet += (int)$a['quantity_change'];
+    } else {
+        $aLost -= (int)$a['quantity_change'];
+    }
 }
 
 $saleList = $badRange ? [] : array_values(array_filter($sales, function ($s) use ($q, $fProd, $from, $to, $prodById) {
-  $pids = array_column($s['items'], 'product_id');
-  if ($fProd !== 0 && !in_array($fProd, $pids, true)) {
-    return false;
-  }
-  if (($from !== '' && $s['sale_date'] < $from) || ($to !== '' && $s['sale_date'] > $to)) {
-    return false;
-  }
-  if ($q === '') {
-    return true;
-  }
-  $hay = $s['code'];
-  foreach ($pids as $pid) {
-    $hay .= ' ' . $prodById[$pid]['sku'] . ' ' . pname($prodById[$pid]);
-  }
-  return stripos($hay, $q) !== false;
+    $pids = array_column($s['items'], 'product_id');
+    if ($fProd !== 0 && !in_array($fProd, $pids, true)) {
+        return false;
+    }
+    if (($from !== '' && $s['sale_date'] < $from) || ($to !== '' && $s['sale_date'] > $to)) {
+        return false;
+    }
+    if ($q === '') {
+        return true;
+    }
+    $hay = $s['code'];
+    foreach ($pids as $pid) {
+        $hay .= ' ' . $prodById[$pid]['sku'] . ' ' . pname($prodById[$pid]);
+    }
+    return stripos($hay, $q) !== false;
 }));
 $adjList = array_values(array_filter($adjs, function ($a) use ($q2, $fType) {
-  if ($fType !== '' && $a['adjustment_type'] !== $fType) {
-    return false;
-  }
-  return $q2 === '' || stripos($a['code'] . ' ' . $a['p']['sku'] . ' ' . pname($a['p']) . ' ' . $a['note'], $q2) !== false;
+    if ($fType !== '' && $a['adjustment_type'] !== $fType) {
+        return false;
+    }
+    $text = $a['code'] . ' ' . $a['p']['sku'] . ' ' . pname($a['p']) . ' ' . $a['note'];
+    return $q2 === '' || stripos($text, $q2) !== false;
 }));
 
 // stock of every product at every location this user may use (the forms show it); the table shows the locations in view
 $stockQty = [];
-$st = $pdo->prepare('SELECT location_id, product_id, current_stock FROM location_stock WHERE location_id IN (' . marks($allowed) . ')');
+$st = $pdo->prepare(
+    'SELECT location_id, product_id, current_stock FROM location_stock WHERE location_id IN (' . marks($allowed) . ')'
+);
 $st->execute($allowed);
 foreach ($st as $r) {
-  $stockQty[(int)$r['location_id']][(int)$r['product_id']] = (int)$r['current_stock'];
+    $stockQty[(int)$r['location_id']][(int)$r['product_id']] = (int)$r['current_stock'];
 }
 $LABEL = ['ok' => 'In stock', 'low' => 'Low stock', 'out' => 'Out of stock'];
 $BADGE = ['ok' => 'in', 'low' => 'lo', 'out' => 'no'];
 $TYPE_BADGE = ['damaged' => 'no', 'expired' => 'lo', 'count' => 'cv'];
 $stockRows = [];
 foreach ($scope as $lid) {
-  foreach ($products as $p) {
-    $n = $stockQty[$lid][(int)$p['product_id']] ?? 0;
-    $stockRows[] = ['loc' => $lid, 'p' => $p, 'qty' => $n, 'status' => stock_status($n, (int)$p['min_stock'])];
-  }
-}
-
-function pack_label($n): string
-{
-  return rtrim(rtrim(number_format((float)$n, 2, '.', ''), '0'), '.') . ' L';
-}
-function money($n): string
-{
-  return number_format((float)$n, 2);
-}
-function dmy(string $d): string
-{
-  return date('d/m/Y', strtotime($d));
-}
-function img_src(array $p): string
-{
-  if (empty($p['image_path'])) {
-    return NOIMG;
-  }
-  $file = __DIR__ . '/../module 1/' . $p['image_path'];
-  return is_file($file) ? IMG_BASE . $p['image_path'] . '?v=' . filemtime($file) : NOIMG;
-}
-function plabel(array $p): string
-{
-  return $p['sku'] . ' · ' . pname($p) . ' ' . $p['viscosity_grade'] . ' (' . pack_label($p['pack_size']) . ')';
-}
-function sign_class(int $n): string
-{
-  return $n < 0 ? 'neg' : ($n > 0 ? 'pos' : '');
+    foreach ($products as $p) {
+        $n = $stockQty[$lid][(int)$p['product_id']] ?? 0;
+        $stockRows[] = ['loc' => $lid, 'p' => $p, 'qty' => $n, 'status' => stock_status($n, (int)$p['min_stock'])];
+    }
 }
 
 // Data used by the dialogs (invoice, edit, delete, count). Built from the same rows as the tables.
 $canPickLoc = count($allowed) > 1;     // admin chooses the location of a new record
 $js = [
-  'today'    => $today,
-  'noteMax'  => NOTE_MAX,
-  'myLoc'    => $canPickLoc ? 0 : $allowed[0],
-  'defLoc'   => $canPickLoc && count($scope) === 1 ? $scope[0] : 0,   // admin filtered to one location
-  'locs'     => [],
-  'products' => [],
-  'order'    => array_map(fn($p) => (int)$p['product_id'], $products),   // active products, for the count sheet
-  'sales'    => [],
-  'adjs'     => [],
-  'stock'    => [],
-  'reopen'   => $reopen,
+    'today'    => $today,
+    'noteMax'  => NOTE_MAX,
+    'myLoc'    => $canPickLoc ? 0 : $allowed[0],
+    'defLoc'   => $canPickLoc && count($scope) === 1 ? $scope[0] : 0,   // admin filtered to one location
+    'locs'     => [],
+    'products' => [],
+    'order'    => array_map(fn($p) => (int)$p['product_id'], $products),   // active products, for the count sheet
+    'sales'    => [],
+    'adjs'     => [],
+    'stock'    => [],
+    'reopen'   => $reopen,
+    'view'     => $viewSale,      // ?sale=ID: open this invoice
 ];
 foreach ($locations as $l) {
-  $js['locs'][(int)$l['location_id']] = [
-    'code' => $l['location_code'], 'name' => $l['location_name'], 'addr' => (string)$l['address'],
-    'short' => SHORT_NAMES[$l['location_code']] ?? $l['location_code'],
-  ];
+    $js['locs'][(int)$l['location_id']] = [
+        'code' => $l['location_code'], 'name' => $l['location_name'], 'addr' => (string)$l['address'],
+        'short' => SHORT_NAMES[$l['location_code']] ?? $l['location_code'],
+    ];
 }
 foreach ($allProducts as $p) {
-  $js['products'][(int)$p['product_id']] = [
-    'sku'   => $p['sku'],
-    'name'  => pname($p),
-    'grade' => $p['viscosity_grade'],
-    'pack'  => pack_label($p['pack_size']),
-    'price' => (float)$p['selling_price'],
-  ];
+    $js['products'][(int)$p['product_id']] = [
+        'sku'   => $p['sku'],
+        'name'  => pname($p),
+        'grade' => $p['viscosity_grade'],
+        'pack'  => pack_label($p['pack_size']),
+        'price' => (float)$p['selling_price'],
+    ];
 }
 foreach ($sales as $s) {
-  $js['sales'][(int)$s['sale_id']] = ['code' => $s['code'], 'date' => $s['sale_date'], 'loc' => (int)$s['location_id'], 'items' => $s['items']];
+    $js['sales'][(int)$s['sale_id']] = [
+        'code' => $s['code'], 'date' => $s['sale_date'], 'loc' => (int)$s['location_id'], 'items' => $s['items'],
+    ];
 }
 foreach ($adjs as $a) {
-  $js['adjs'][(int)$a['adjustment_id']] = [
-    'code' => $a['code'], 'date' => $a['adjustment_date'], 'loc' => (int)$a['location_id'], 'type' => $a['adjustment_type'],
-    'product_id' => (int)$a['product_id'], 'qty' => (int)$a['quantity_change'],
-  ];
+    $js['adjs'][(int)$a['adjustment_id']] = [
+        'code' => $a['code'], 'date' => $a['adjustment_date'], 'loc' => (int)$a['location_id'],
+        'type' => $a['adjustment_type'],
+        'product_id' => (int)$a['product_id'], 'qty' => (int)$a['quantity_change'],
+    ];
 }
 foreach ($allowed as $lid) {
-  $js['stock'][$lid] = (object)($stockQty[$lid] ?? []);
+    $js['stock'][$lid] = (object)($stockQty[$lid] ?? []);
 }
 $js['locs']     = (object)$js['locs'];
 $js['products'] = (object)$js['products'];
@@ -610,9 +560,9 @@ $cols = $many ? 7 : 6;
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>IPTB-LSMS · Sales and Stock Adjustment</title>
-  <?= session_bridge_script($me) ?>
-  <script src="../lsms.js"></script>
-  <style>
+  <?= session_bridge_script($me, $nonce) ?>
+  <script src="../lsms.js" nonce="<?= e($nonce) ?>"></script>
+  <style nonce="<?= e($nonce) ?>">
     :root{--red:#d4161c;--red-d:#a80f14;--yel:#f5c400;--ink:#17202a;--mut:#5c6670;--line:#dfe3e8;--bg:#f6f7f9;--ok:#1d7a3e;--okb:#e1f4e7;--lo:#8a5a00;--lob:#fdf0cc;--no:#b3261e;--nob:#fde4e2;--cv:#1a4fa0;--cvb:#e3ecfb}
     *{box-sizing:border-box}
     body{margin:0;font-family:"Segoe UI",system-ui,-apple-system,Roboto,Arial,sans-serif;color:var(--ink);background:#fff;line-height:1.45}
@@ -645,6 +595,9 @@ $cols = $many ? 7 : 6;
     .ib:hover{background:var(--bg)}.ib.d{background:var(--nob);border-color:#f0b4b0}.ib.d:hover{background:#fbd3cf}
     .ib:disabled{opacity:.35;cursor:not-allowed}
     .pimg img{max-width:100%;max-height:100%;object-fit:contain}
+    .cnt-opts{display:flex;gap:12px;flex-wrap:wrap}
+    .w860{min-width:860px}.w900{min-width:900px}.w1180{min-width:1180px}
+    .mt0{margin-top:0}.mt28{margin-top:28px}
     .pimg{width:50px;height:50px;border:1px solid var(--line);border-radius:6px;display:flex;align-items:center;justify-content:center;background:#fff}
     :focus-visible{outline:3px solid #1a5fd0;outline-offset:2px}
     .wrap{overflow-x:auto;border:1px solid var(--line);border-radius:6px}
@@ -736,7 +689,7 @@ $cols = $many ? 7 : 6;
       <div>
         <?php if ($isAdmin): ?>
           <label class="locsel">Location
-            <select name="loc" form="ff" onchange="this.form.submit()">
+            <select name="loc" form="ff" data-autosubmit>
               <option value="">All locations</option>
               <?php foreach ($locations as $l): ?>
                 <option value="<?= e($l['location_code']) ?>" <?= $loc === $l['location_code'] ? ' selected' : '' ?>><?= e($l['location_name']) ?></option>
@@ -763,14 +716,14 @@ $cols = $many ? 7 : 6;
       </div>
       <div class="bar">
         <input id="q" name="q" form="ff" type="search" value="<?= e($q) ?>" maxlength="100" placeholder="Search sale ID, SKU or product" aria-label="Search sales">
-        <select name="prod" form="ff" aria-label="Filter by product" onchange="this.form.submit()">
+        <select name="prod" form="ff" aria-label="Filter by product" data-autosubmit>
           <option value="">All products</option>
           <?php foreach ($allProducts as $p): ?>
             <option value="<?= (int)$p['product_id'] ?>" <?= $fProd === (int)$p['product_id'] ? ' selected' : '' ?>><?= e(plabel($p)) ?></option>
           <?php endforeach; ?>
         </select>
-        <label>From <input name="from" form="ff" type="date" value="<?= e($from) ?>" max="<?= e($today) ?>" aria-label="From date" onchange="this.form.submit()"></label>
-        <label>to <input name="to" form="ff" type="date" value="<?= e($to) ?>" max="<?= e($today) ?>" aria-label="To date" onchange="this.form.submit()"></label>
+        <label>From <input name="from" form="ff" type="date" value="<?= e($from) ?>" max="<?= e($today) ?>" aria-label="From date" data-autosubmit></label>
+        <label>to <input name="to" form="ff" type="date" value="<?= e($to) ?>" max="<?= e($today) ?>" aria-label="To date" data-autosubmit></label>
         <button class="btn sec" type="submit" form="ff">Search</button>
         <button class="btn" type="button" id="addSale">Add sale</button>
         <?php if ($q !== '' || $fProd || $from !== '' || $to !== ''): ?><a class="clear" href="<?= e($clearSales) ?>">Clear filters</a><?php endif; ?>
@@ -822,7 +775,7 @@ $cols = $many ? 7 : 6;
       </div>
       <div class="bar">
         <input id="q2" name="q2" form="ff" type="search" value="<?= e($q2) ?>" maxlength="100" placeholder="Search reference, SKU, product or remark" aria-label="Search adjustments">
-        <select name="type" form="ff" aria-label="Filter by type" onchange="this.form.submit()">
+        <select name="type" form="ff" aria-label="Filter by type" data-autosubmit>
           <option value="">All types</option>
           <?php foreach (ADJ_TYPES as $k => $lab): ?>
             <option value="<?= $k ?>" <?= $fType === $k ? ' selected' : '' ?>><?= e($lab) ?></option>
@@ -842,7 +795,7 @@ $cols = $many ? 7 : 6;
             <h3>Physical stock count</h3>
             <p class="lead">Enter the quantity counted on the shelf. Leave a product blank if it was not counted.</p>
           </div>
-          <div style="display:flex;gap:12px;flex-wrap:wrap">
+          <div class="cnt-opts">
             <?php if ($canPickLoc): ?>
               <label>Location<select name="location_id" id="cLoc">
                   <option value="">Select location</option>
@@ -854,7 +807,7 @@ $cols = $many ? 7 : 6;
         </div>
         <div class="formula">System balance = opening stock + received &minus; sold &minus; damaged/expired &nbsp;·&nbsp; Variance = physical count &minus; system balance</div>
         <div class="wrap">
-          <table style="min-width:860px">
+          <table class="w860">
             <thead>
               <tr>
                 <th>SKU</th>
@@ -874,10 +827,10 @@ $cols = $many ? 7 : 6;
         </div>
       </form>
 
-      <h3 style="margin-top:28px">Adjustment history</h3>
+      <h3 class="mt28">Adjustment history</h3>
       <p class="lead">Every write-off and count variance, kept so discrepancies can be traced later.</p>
       <div class="wrap">
-        <table style="min-width:900px">
+        <table class="w900">
           <thead>
             <tr>
               <th>Ref</th>
@@ -922,7 +875,7 @@ $cols = $many ? 7 : 6;
     <h3>Stock on hand</h3>
     <p class="lead">Updated automatically whenever a sale or stock adjustment is saved, edited or removed.</p>
     <div class="wrap">
-      <table style="min-width:1180px">
+      <table class="w1180">
         <thead>
           <tr>
             <th>Image</th>
@@ -941,7 +894,7 @@ $cols = $many ? 7 : 6;
         <tbody>
           <?php foreach ($stockRows as $r): $p = $r['p']; ?>
             <tr class="<?= in_array($r['loc'] . ':' . $p['product_id'], $hl, true) ? 'flash' : '' ?>">
-              <td><span class="pimg"><img src="<?= e(img_src($p)) ?>" alt="<?= e(pname($p)) ?>" loading="lazy" onerror="this.onerror=null;this.src=NOIMG"></span></td>
+              <td><span class="pimg"><img src="<?= e(img_src($p)) ?>" alt="<?= e(pname($p)) ?>" loading="lazy" class="pimg-i"></span></td>
               <td class="nw"><?= e($p['sku']) ?></td>
               <td><b><?= e(pname($p)) ?></b><span class="sub"><?= e($p['viscosity_grade']) ?></span></td>
               <?php if ($many): ?><td><?= e(loc_short($locById, $r['loc'])) ?></td><?php endif; ?>
@@ -1000,6 +953,7 @@ $cols = $many ? 7 : 6;
         <div class="tot" id="fTot"></div>
         <p class="note" id="fNote" hidden>Changing a quantity adjusts stock by the difference between the old and new quantities. Products already on this sale keep the price they were sold at.</p>
         <div class="err" data-for="items" role="alert"></div>
+        <div class="err" data-for="form" role="alert"></div>
       </div>
       <div class="df"><button class="btn sec" type="button" data-close>Cancel</button><button class="btn" type="submit">Save sale</button></div>
     </form>
@@ -1032,6 +986,7 @@ $cols = $many ? 7 : 6;
           <label class="full">Quantity (units)<input name="qty" type="number" min="1" step="1" inputmode="numeric"><span class="ferr" data-for="qty"></span></label>
           <label class="full">Note<input name="note" maxlength="<?= NOTE_MAX ?>" placeholder="e.g. Tin dented during delivery, leaking at the seam"><span class="ferr" data-for="note"></span></label>
         </div>
+        <div class="err" data-for="form" role="alert"></div>
       </div>
       <div class="df"><button class="btn sec" type="button" data-close>Cancel</button><button class="btn" type="submit">Save adjustment</button></div>
     </form>
@@ -1058,7 +1013,7 @@ $cols = $many ? 7 : 6;
 
   <div id="toast" role="status" class="<?= $flash ? 'on ' . e($flash['type']) : '' ?>"><?= $flash ? e($flash['msg']) : '' ?></div>
 
-  <script>
+  <script nonce="<?= e($nonce) ?>">
     var NOIMG = <?= json_encode(NOIMG) ?>;
     const DATA = <?= json_encode($js, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>;
 
@@ -1068,7 +1023,7 @@ $cols = $many ? 7 : 6;
     const money = n => Number(n).toLocaleString('en-MY', {minimumFractionDigits: 2, maximumFractionDigits: 2});
     const dmy = d => d ? d.split('-').reverse().join('/') : '';
     const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
-    const sign = n => (n > 0 ? '+' : n < 0 ? '−' : '') + Math.abs(n);
+    const sign = n => (n > 0 ? '+' : n < 0 ? '-' : '') + Math.abs(n);
     const signCls = n => n < 0 ? 'neg' : n > 0 ? 'pos' : '';
     const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
     const label = id => {const p = P(id); return `${p.sku} · ${p.name} ${p.grade} (${p.pack})`};
@@ -1105,9 +1060,13 @@ $cols = $many ? 7 : 6;
     function showTab(t){
       [['tS', 'pS', 'sales'], ['tA', 'pA', 'adj']].forEach(([b, p, k]) => {const on = k === t; $(b).setAttribute('aria-selected', on); $(p).hidden = !on});
       $('tabIn').value = t === 'adj' ? 'adj' : '';
+      setParam('tab', t === 'adj' ? 'adj' : null);
+    }
+    // change one value in the address without reloading the page
+    function setParam(k, v){
       try {
         const u = new URL(location.href);
-        if(t === 'adj') u.searchParams.set('tab', 'adj'); else u.searchParams.delete('tab');
+        if(v) u.searchParams.set(k, v); else u.searchParams.delete(k);
         history.replaceState(null, '', u);
       } catch(e) {}
     }
@@ -1172,7 +1131,7 @@ $cols = $many ? 7 : 6;
     function delSale(id){
       const s = DATA.sales[id];
       confirmBox({title: 'Delete this sale?', no: 'Keep sale', yes: 'Delete sale', action: 'sale_delete', idName: 'sale_id', id,
-        body: `<p style="margin-top:0">Sale <b>${esc(s.code)}</b> (${dmy(s.date)}, ${esc(loc(s.loc).short)}) will be removed and its units returned to stock:</p><ul>` +
+        body: `<p class="mt0">Sale <b>${esc(s.code)}</b> (${dmy(s.date)}, ${esc(loc(s.loc).short)}) will be removed and its units returned to stock:</p><ul>` +
           s.items.map(i => `<li>${esc(P(i.product_id).sku)}: <span class="pos">+${plural(i.qty, 'unit')}</span></li>`).join('') + '</ul>'});
     }
 
@@ -1191,7 +1150,13 @@ $cols = $many ? 7 : 6;
       $('vTitle').textContent = 'Invoice · ' + DATA.sales[id].code;
       $('vBody').innerHTML = invoiceHtml(DATA.sales[id]);
       $('dView').showModal();
+      setParam('sale', id);        // the address names the open sale (?sale=12)
     }
+    // when the invoice closes (Close button, Esc or otherwise) the address no longer names the sale
+    const unviewSale = () => setParam('sale', null);
+    $('dView').querySelector('[data-close]').addEventListener('click', unviewSale);
+    $('dView').addEventListener('cancel', unviewSale);
+    $('dView').addEventListener('close', unviewSale);
 
     // ---------- Damaged / expired ----------
     const af = $('dAdj').querySelector('form');
@@ -1211,7 +1176,7 @@ $cols = $many ? 7 : 6;
       const a = DATA.adjs[id];
       if(!a || a.type === 'count') return;
       confirmBox({title: 'Delete this adjustment?', no: 'Keep adjustment', yes: 'Delete adjustment', action: 'adj_delete', idName: 'adjustment_id', id,
-        body: `<p style="margin-top:0">Adjustment <b>${esc(a.code)}</b> (${a.type === 'damaged' ? 'Damaged' : 'Expired'}, ${dmy(a.date)}, ${esc(loc(a.loc).short)}) will be removed and its units returned to stock:</p>` +
+        body: `<p class="mt0">Adjustment <b>${esc(a.code)}</b> (${a.type === 'damaged' ? 'Damaged' : 'Expired'}, ${dmy(a.date)}, ${esc(loc(a.loc).short)}) will be removed and its units returned to stock:</p>` +
           `<ul><li>${esc(P(a.product_id).sku)}: <span class="pos">+${plural(-a.qty, 'unit')}</span></li></ul>`});
     }
 
@@ -1262,6 +1227,14 @@ $cols = $many ? 7 : 6;
     $('cCancel').onclick = closeCount;
 
     // ---------- Events ----------
+    // filters apply as soon as they change (listeners, because the Content-Security-Policy blocks inline onchange="")
+    document.querySelectorAll('[data-autosubmit]').forEach(el => el.addEventListener('change', () => el.form.submit()));
+    // a product photo that fails to load is replaced by the placeholder (also for images that failed before this ran)
+    document.querySelectorAll('img.pimg-i').forEach(im => {
+      const fallback = () => { if(im.src !== NOIMG) im.src = NOIMG; };
+      im.addEventListener('error', fallback, {once: true});
+      if(im.complete && im.naturalWidth === 0 && im.getAttribute('src')) fallback();
+    });
     $('tS').onclick = () => showTab('sales');
     $('tA').onclick = () => showTab('adj');
     $('addSale').onclick = () => openSale();
@@ -1272,6 +1245,8 @@ $cols = $many ? 7 : 6;
     $('cntBtn').onclick = () => openCount();
 
     // after a validation error the server sends the form back: open it again with the typed values
+    if(DATA.view && DATA.sales[DATA.view]) openView(String(DATA.view));
+    else setParam('sale', null);   // a refused ?sale= is not kept in the address
     const R = DATA.reopen;
     if(R){
       if(R.dlg === 'dSale') openSale(R.values.action === 'sale_update' ? R.values.sale_id : null, R.values, R.errors);
@@ -1281,7 +1256,7 @@ $cols = $many ? 7 : 6;
     const t = $('toast');
     if(t.classList.contains('on')) setTimeout(() => t.classList.remove('on'), 5000);
   </script>
-  <script src="../sidebar.js"></script>
+  <script src="../sidebar.js" nonce="<?= e($nonce) ?>"></script>
 </body>
 
 </html>
