@@ -7,9 +7,16 @@ const DB_NAME = 'iptb_lsms';
 const DB_USER = 'root';
 const DB_PASS = '';
 
-function db(): PDO
+/**
+ * The shared PDO connection. Pass $fresh = true to drop it and connect again,
+ * e.g. after the connection was lost in the middle of a save.
+ */
+function db(bool $fresh = false): PDO
 {
     static $pdo = null;
+    if ($fresh) {
+        $pdo = null;
+    }
     if ($pdo === null) {
         $pdo = new PDO(
             'mysql:host=' . DB_HOST . ';dbname=' . DB_NAME . ';charset=utf8mb4',

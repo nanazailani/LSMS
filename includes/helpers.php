@@ -1,5 +1,6 @@
 <?php
-// Shared helpers for Module 1 (Lubricant Product Management), the admin page and Module 2 (Stock Receiving).
+// Shared helpers for Module 1 (Lubricant Product Management), the admin page, Module 2 (Stock Receiving)
+// and Module 3 (Sales and Stock Adjustment).
 
 const PRODUCT_TYPES   = ['Engine oil', 'Gear oil', 'Motorcycle oil', 'Grease', 'Other'];
 const PACK_SIZES      = [0.5, 0.8, 1.0, 4.0, 18.0, 208.0];   // litres per pack
@@ -479,4 +480,390 @@ function check_stock_drop(PDO $pdo, int $locationId, array $delta, string $verb)
         }
     }
     return null;
+}
+
+
+// ---------------------------------------------------------------------
+// Module 3: Sales and stock adjustment
+// ---------------------------------------------------------------------
+const ADJ_TYPES = ['damaged' => 'Damaged', 'expired' => 'Expired', 'count' => 'Count variance'];
+const NOTE_MAX  = 120;
+
+/** A posted text value, or '' when the field is missing or not text (e.g. sent as an array). */
+function in_str($v): string
+{
+    return is_string($v) ? trim($v) : '';
+}
+
+/** product_id => SKU of the products that can still be sold, in product order. */
+function active_skus(PDO $pdo): array
+{
+    $rows = $pdo->query('SELECT product_id, sku FROM products WHERE is_active = 1 ORDER BY product_id')->fetchAll();
+    return array_column($rows, 'sku', 'product_id');
+}
+
+/** "1 unit", "3 units" */
+function units_text(int $n): string
+{
+    return $n . ' unit' . ($n === 1 ? '' : 's');
+}
+
+/**
+ * Check a posted quantity (SQAP TC3-01): a whole number from 1 to 999999.
+ * $for names the line, e.g. ' for LUB-005'. Returns the error message, or null.
+ */
+function qty_error(string $qty, string $for = ''): ?string
+{
+    if ($qty === '' || (preg_match('/^[+-]?\d+$/', $qty) && (int)$qty < 1)) {
+        return 'Quantity must be at least 1' . $for . '.';
+    }
+    if (!preg_match('/^\d+$/', $qty)) {
+        return 'Quantity must be a whole number' . $for . '.';
+    }
+    if (strlen(ltrim($qty, '0')) > 6) {
+        return 'Quantity must be 999999 or less' . $for . '.';
+    }
+    return null;
+}
+
+/**
+ * The product lines of a sale.
+ * At least one line, every line an active product (or one already on this sale), no product twice,
+ * quantity a whole number of at least 1. The selling price is never read from the form:
+ * the page uses the product's price, or the price already saved on the sale.
+ *
+ * @return array [?string $error, array $items (product_id => qty)]
+ */
+function validate_sale_lines(PDO $pdo, $rows, array $alsoAllowed = []): array
+{
+    if (!is_array($rows)) {
+        $rows = [];
+    }
+    $prods = $pdo->query('SELECT product_id, sku, is_active FROM products')->fetchAll();
+    $prods = array_column($prods, null, 'product_id');
+
+    $items = [];
+    foreach ($rows as $r) {
+        if (!is_array($r)) {
+            continue;
+        }
+        $pid = in_str($r['product_id'] ?? '');
+        $qty = in_str($r['qty'] ?? '');
+        if ($pid === '' && $qty === '') {
+            continue;                                    // a completely blank line is ignored
+        }
+        if (
+            !preg_match('/^\d{1,9}$/', $pid) || !isset($prods[(int)$pid])
+            || ((int)$prods[(int)$pid]['is_active'] !== 1 && !in_array((int)$pid, $alsoAllowed, true))
+        ) {
+            return ['Select a product on every line, or remove the empty line.', []];
+        }
+        $pid = (int)$pid;
+        $sku = $prods[$pid]['sku'];
+        if (isset($items[$pid])) {
+            return [$sku . ' appears twice. Combine it into one line.', []];
+        }
+        if (($m = qty_error($qty, ' for ' . $sku)) !== null) {
+            return [$m, []];
+        }
+        $items[$pid] = (int)$qty;
+    }
+    if (!$items) {
+        return ['Add at least one product to the sale.', []];
+    }
+    return [null, $items];
+}
+
+/**
+ * Validate a sale. Used by BOTH Add and Edit so each rule is written once.
+ * On Edit the location is fixed (pass it as $fixedLoc): a sale cannot move to another location,
+ * and $keepProducts are the products already on the sale (allowed even if no longer active).
+ *
+ * @return array [array $errors (field => message), array $clean values]
+ */
+function validate_sale(
+    PDO $pdo,
+    array $in,
+    array $allowedLocs,
+    ?int $fixedLoc,
+    array $keepProducts,
+    string $today
+): array {
+    $err = [];
+    $v   = [];
+
+    $v['sale_date'] = in_str($in['sale_date'] ?? '');
+    if (($m = check_date($v['sale_date'], 'sale date', $today)) !== null) {
+        $err['sale_date'] = $m;
+    }
+
+    $v['location_id'] = $fixedLoc ?? check_location($in['location_id'] ?? '', $allowedLocs);
+    if ($v['location_id'] === null) {
+        $err['location_id'] = 'Select the location where the sale was made.';
+    }
+
+    [$lineErr, $v['items']] = validate_sale_lines($pdo, $in['items'] ?? [], $keepProducts);
+    if ($lineErr !== null) {
+        $err['items'] = $lineErr;
+    }
+
+    return [$err, $v];
+}
+
+/**
+ * Validate a damaged / expired write-off.
+ * Location, date (not in the future), reason, an active product, a whole-number quantity of at least 1
+ * and a note are required. Whether the units are in stock is checked later, with the stock row locked.
+ *
+ * @return array [array $errors (field => message), array $clean values]
+ */
+function validate_writeoff(PDO $pdo, array $in, array $allowedLocs, string $today): array
+{
+    $err = [];
+    $v   = [];
+
+    $v['location_id'] = check_location($in['location_id'] ?? '', $allowedLocs);
+    if ($v['location_id'] === null) {
+        $err['location_id'] = 'Select the location.';
+    }
+
+    $v['adj_date'] = in_str($in['adj_date'] ?? '');
+    if (($m = check_date($v['adj_date'], 'date', $today)) !== null) {
+        $err['adj_date'] = $m;
+    }
+
+    $v['reason'] = in_str($in['reason'] ?? '');
+    if ($v['reason'] !== 'damaged' && $v['reason'] !== 'expired') {
+        $err['reason'] = 'Choose damaged or expired.';
+    }
+
+    $skus = active_skus($pdo);
+    $pid  = in_str($in['product_id'] ?? '');
+    if (!preg_match('/^\d{1,9}$/', $pid) || !isset($skus[(int)$pid])) {
+        $err['product_id'] = 'Select the product.';
+    } else {
+        $v['product_id'] = (int)$pid;
+        $v['sku']        = $skus[(int)$pid];
+    }
+
+    $qty = in_str($in['qty'] ?? '');
+    if (($m = qty_error($qty)) !== null) {
+        $err['qty'] = $m;
+    } else {
+        $v['qty'] = (int)$qty;
+    }
+
+    $v['note'] = in_str($in['note'] ?? '');
+    if ($v['note'] === '') {
+        $err['note'] = 'Enter a note explaining the damage or expiry.';
+    } elseif (text_len($v['note']) > NOTE_MAX) {
+        $err['note'] = 'The note must be ' . NOTE_MAX . ' characters or less.';
+    }
+
+    return [$err, $v];
+}
+
+/**
+ * Validate a physical stock count (one location at a time).
+ * Location and date are required. A product left blank was not counted; a count is a whole number of 0 or more;
+ * at least one product must be counted. The variance and its remark are checked with check_count_lines()
+ * once the stock rows are locked, because the variance depends on the stock at that moment.
+ *
+ * @return array [array $errors, array $clean values]
+ *   $errors['items'] is a list of messages and $errors['bad'] is product_id => 'count' | 'remark'.
+ *   $clean['lines'] is product_id => [count, sys (system balance the counter saw), remark].
+ */
+function validate_count(PDO $pdo, array $in, array $allowedLocs, string $today): array
+{
+    $err  = [];
+    $v    = ['lines' => []];
+    $msgs = [];
+    $bad  = [];
+
+    $v['location_id'] = check_location($in['location_id'] ?? '', $allowedLocs);
+    if ($v['location_id'] === null) {
+        $err['location_id'] = 'Select the location you are counting.';
+    }
+
+    $v['count_date'] = in_str($in['count_date'] ?? '');
+    if (($m = check_date($v['count_date'], 'count date', $today)) !== null) {
+        $err['count_date'] = $m;
+    }
+
+    $counts  = is_array($in['counts'] ?? null) ? $in['counts'] : [];
+    $remarks = is_array($in['remarks'] ?? null) ? $in['remarks'] : [];
+    $sys     = is_array($in['sys'] ?? null) ? $in['sys'] : [];
+    foreach (active_skus($pdo) as $pid => $sku) {
+        $c = in_str($counts[$pid] ?? '');
+        if ($c === '') {
+            continue;                                    // not counted
+        }
+        if (!preg_match('/^\d{1,6}$/', $c)) {
+            $msgs[] = 'Physical count for ' . $sku . ' must be a whole number of 0 or more.';
+            $bad[$pid] = 'count';
+            continue;
+        }
+        $r = in_str($remarks[$pid] ?? '');
+        if (text_len($r) > NOTE_MAX) {
+            $msgs[] = 'The remark for ' . $sku . ' must be ' . NOTE_MAX . ' characters or less.';
+            $bad[$pid] = 'remark';
+            continue;
+        }
+        $s = in_str($sys[$pid] ?? '');
+        $v['lines'][$pid] = [
+            'count'  => (int)$c,
+            'sys'    => preg_match('/^\d{1,9}$/', $s) ? (int)$s : null,
+            'remark' => $r,
+        ];
+    }
+    if (!$msgs && !$v['lines'] && $v['location_id'] !== null) {
+        $msgs[] = 'Enter the physical count for at least one product.';
+    }
+    if ($msgs) {
+        $err['items'] = $msgs;
+        $err['bad']   = $bad;
+    }
+    return [$err, $v];
+}
+
+/**
+ * Current stock of these products at a location, locked until commit (product_id => packs).
+ * A product without a stock row has 0.
+ */
+function lock_stock(PDO $pdo, int $locationId, array $productIds): array
+{
+    $productIds = array_values(array_unique(array_map('intval', $productIds)));
+    $out = array_fill_keys($productIds, 0);
+    if (!$productIds) {
+        return $out;
+    }
+    $st = $pdo->prepare(
+        'SELECT product_id, current_stock FROM location_stock
+          WHERE location_id = ? AND product_id IN (' . implode(',', array_fill(0, count($productIds), '?')) . ')
+            FOR UPDATE'
+    );
+    $st->execute(array_merge([$locationId], $productIds));
+    foreach ($st as $r) {
+        $out[(int)$r['product_id']] = (int)$r['current_stock'];
+    }
+    return $out;
+}
+
+/**
+ * A sale cannot take more units than the location has. When a sale is edited,
+ * the units it already took count as available again.
+ * $new and $old are product_id => qty. Returns the error message, or null.
+ */
+function check_sale_stock(array $stock, array $new, array $old, array $skus, string $where): ?string
+{
+    foreach ($new as $pid => $q) {
+        $avail = ($stock[$pid] ?? 0) + ($old[$pid] ?? 0);
+        if ($q > $avail) {
+            return 'Only ' . units_text($avail) . ' of ' . ($skus[$pid] ?? '?') . ' '
+                . ($avail === 1 ? 'is' : 'are') . ' '
+                . (isset($old[$pid]) ? 'available' : 'in stock') . ' at ' . $where . '. Reduce the quantity.';
+        }
+    }
+    return null;
+}
+
+/**
+ * After the stock rows are locked: every counted product must still have the system balance
+ * the counter saw, and a count that differs from it needs a remark.
+ *
+ * @return array [array $messages, array $bad (product_id => 'count' | 'remark')]
+ */
+function check_count_lines(array $lines, array $stock, array $skus): array
+{
+    $msgs = [];
+    $bad  = [];
+    foreach ($lines as $pid => $l) {
+        $now = $stock[$pid] ?? 0;
+        if ($l['sys'] !== $now) {
+            $msgs[] = 'The system balance of ' . $skus[$pid] . ' changed to ' . $now
+                . ' while you were counting. Check the count and confirm again.';
+            $bad[$pid] = 'count';
+            continue;
+        }
+        $d = $l['count'] - $now;
+        if ($d !== 0 && $l['remark'] === '') {
+            $msgs[] = 'Explain the variance of ' . sprintf('%+d', $d) . ' for ' . $skus[$pid] . ' in the remark.';
+            $bad[$pid] = 'remark';
+        }
+    }
+    return [$msgs, $bad];
+}
+
+/**
+ * A random value for this response. Only <script> and <style> tags that carry it may run,
+ * so text injected into the page cannot run as script even if it is not escaped.
+ */
+function csp_nonce(): string
+{
+    static $nonce = null;
+    return $nonce ??= base64_encode(random_bytes(16));
+}
+
+/** Strict Content-Security-Policy: scripts and styles only from this site or with the nonce. */
+function send_csp(): void
+{
+    $n = csp_nonce();
+    header(
+        "Content-Security-Policy: default-src 'self'; script-src 'self' 'nonce-$n'; style-src 'self' 'nonce-$n'; "
+        . "img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; "
+        . "form-action 'self'; frame-ancestors 'none'"
+    );
+}
+
+/**
+ * Undo an open transaction without throwing. If the database connection was lost,
+ * rollBack() itself fails; MySQL has already discarded the unfinished transaction,
+ * so that second error is ignored instead of ending the page with a fatal error.
+ */
+function rollback_quietly(PDO $pdo): void
+{
+    try {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+    } catch (PDOException $ex) {
+        // connection gone: nothing was committed
+    }
+}
+
+/**
+ * Write a refused access attempt to the server log (Apache error.log in XAMPP),
+ * with the user, the client address and what was asked for. Returns the line written.
+ */
+function log_denied(array $user, string $what): string
+{
+    $line = sprintf(
+        'IPTB-LSMS access denied: user %d (%s, %s, location %s) from %s tried to %s',
+        (int)($user['user_id'] ?? 0),
+        (string)($user['email'] ?? '?'),
+        (string)($user['role'] ?? '?'),
+        (string)($user['location_code'] ?? 'all'),
+        (string)($_SERVER['REMOTE_ADDR'] ?? 'cli'),
+        preg_replace('/[\x00-\x1F\x7F]/', '?', $what)   // no line breaks: one attempt is one log line
+    );
+    error_log($line);
+    return $line;
+}
+
+/**
+ * The posted fields as flat name => value pairs (items[0][qty] => '3'), so a form can be
+ * sent again from hidden inputs. Only text values are kept.
+ */
+function flatten_fields(array $in, string $prefix = ''): array
+{
+    $out = [];
+    foreach ($in as $k => $v) {
+        $name = $prefix === '' ? (string)$k : $prefix . '[' . $k . ']';
+        if (is_array($v)) {
+            $out += flatten_fields($v, $name);
+        } elseif (is_string($v)) {
+            $out[$name] = $v;
+        }
+    }
+    return $out;
 }

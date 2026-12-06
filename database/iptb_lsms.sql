@@ -21,6 +21,32 @@ SET time_zone = "+00:00";
 -- Database: `iptb_lsms`
 --
 
+DELIMITER $$
+--
+-- Procedures
+-- Every stock change goes through sp_stock_change (called by the triggers on delivery_items,
+-- sale_items and stock_adjustments). It blocks any change that would take stock below 0.
+-- When exporting again from phpMyAdmin, tick "Add CREATE PROCEDURE / FUNCTION / EVENT" so it is kept.
+--
+DROP PROCEDURE IF EXISTS `sp_stock_change`$$
+CREATE PROCEDURE `sp_stock_change` (IN `p_location` INT, IN `p_product` INT, IN `p_delta` INT)
+BEGIN
+  DECLARE v_stock INT DEFAULT 0;
+  DECLARE v_msg   VARCHAR(200);
+  INSERT IGNORE INTO location_stock (location_id, product_id, opening_stock, opening_date, current_stock)
+  VALUES (p_location, p_product, 0, CURDATE(), 0);
+  SELECT current_stock INTO v_stock FROM location_stock
+   WHERE location_id = p_location AND product_id = p_product FOR UPDATE;
+  IF v_stock + p_delta < 0 THEN
+    SET v_msg = CONCAT('Stock would drop below 0 (', v_stock, ' pack(s) in stock, change ', p_delta, ').');
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = v_msg;
+  END IF;
+  UPDATE location_stock SET current_stock = v_stock + p_delta
+   WHERE location_id = p_location AND product_id = p_product;
+END$$
+
+DELIMITER ;
+
 -- --------------------------------------------------------
 
 --
