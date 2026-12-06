@@ -1,0 +1,6 @@
+# functions.php is a shared include used by sales-adjustment.php through a
+# server-side require; it is never meant to be opened directly over HTTP.
+# Deny direct web access (the include still works for the application).
+<Files "functions.php">
+    Require all denied
+</Files>

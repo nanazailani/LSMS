@@ -1,0 +1,17 @@
+# IPTB-LSMS hardening (addresses OWASP ZAP findings, QAS3-03).
+# Turn off directory listing so folders without an index file return 403
+# instead of showing their contents.
+Options -Indexes
+
+# Do not reveal the server version on generated error pages.
+ServerSignature Off
+
+<IfModule mod_headers.c>
+    # Defence-in-depth headers on every response, including the static
+    # prototype and asset files that do not run the PHP header code.
+    # The PHP pages already send these plus a per-request CSP nonce.
+    Header set X-Content-Type-Options "nosniff"
+    Header set X-Frame-Options "DENY"
+    # Do not advertise the PHP version.
+    Header unset X-Powered-By
+</IfModule>
