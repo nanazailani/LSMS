@@ -160,7 +160,7 @@ function m4_build_seed(PDO $pdo, array $allowed, array $locations, array $locByI
     if (!$isAdmin) {
         $sql .= ' WHERE location_id IN (' . m4_marks($allowed) . ')';
     }
-    $sql .= ' ORDER BY generated_at DESC';
+    $sql .= ' ORDER BY generated_at DESC, report_id DESC';
     $st = $pdo->prepare($sql);
     $st->execute($isAdmin ? [] : $allowed);
     $saved = [];

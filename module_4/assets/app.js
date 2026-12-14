@@ -47,6 +47,7 @@ const ICON = {
   cart: '<path d="M6 6h15l-1.5 9h-12zM6 6 5 3H2"/><circle cx="9" cy="20" r="1.5"/><circle cx="18" cy="20" r="1.5"/>',
   print: '<path d="M6 9V2h12v7M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2M6 14h12v8H6z"/>',
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>',
+  eye: '<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/>',
   trash: '<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/>',
   arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
   back: '<path d="M19 12H5M11 18l-6-6 6-6"/>',
@@ -186,14 +187,84 @@ const visibleReports = () => S.saved.filter(visible);
 const findReport = id => S.saved.find(r => r.id === id && (LS.isAdmin || r.loc === LS.myLoc));
 const genText = at => fmtDate(at.slice(0, 10)) + ", " + at.slice(11, 16);
 
-function exportCSV(r) {
-  const head = ["Location", "SKU", "Product", "Grade", "Brand", "Type", "Pack (L)", "Opening", "Received", "Sold", "Damaged/expired", "Balance", "Litres", "Stock value (RM)", "Sales value (RM)", "Status"];
-  const lines = [head, ...r.rows.map(x => [LS.locName(x.loc), x.sku, x.name, x.grade, x.brand, x.type, x.packL, x.opening, x.received, x.sold, x.damaged, x.balance, x.litres, x.value.toFixed(2), x.salesValue.toFixed(2), x.status])];
-  const csv = lines.map(l => l.map(v => /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : v).join(",")).join("\n");
+function downloadFile(name, mime, text) {
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
-  a.download = (r.id || "report-preview") + "_" + r.from + "_" + r.to + ".csv";
-  document.body.appendChild(a); a.click(); a.remove();
+  a.href = URL.createObjectURL(new Blob(["\ufeff" + text], { type: mime }));
+  a.download = name; document.body.appendChild(a); a.click(); a.remove();
+}
+const exportName = (r, ext) => (r.id || "report-preview") + "_" + r.from + "_" + r.to + "." + ext;
+const reportInfo = r => [["Report", r.title], ["Report ID", r.id || "Preview (not saved)"], ["Period covered", periodText(r.from, r.to)], ["Location", locLabel(r.loc)],
+  ["Filters", r.filters.slice(1).join(" · ") || "None"], ["Generated", r.generatedAt ? genText(r.generatedAt) : new Date().toLocaleString("en-GB")]];
+const reportKpis = r => [["Closing balance (units)", n0(r.sum.balance)], ["Total litres", lit(r.sum.litres) + " L"], ["Stock value", "RM " + rm(r.sum.value)],
+  ["Units sold", n0(r.sum.sold)], ["Sales value", "RM " + rm(r.sum.salesValue)], ["Low / out of stock", r.sum.low + " / " + r.sum.out]];
+const TBL_HEAD = ["SKU", "Product", "Brand", "Grade", "Pack", "Location", "Opening", "Received", "Sold", "Dmg / exp", "Balance", "Litres", "Value (RM)", "Status"];
+const tblRow = x => [x.sku, x.name, x.brand, x.grade, pack(x.packL), locShort(x.loc), x.opening, x.received, x.sold, x.damaged, x.balance, x.litres, x.value.toFixed(2), STATUS_LABEL[x.status] || x.status];
+const tblTotal = r => ["GRAND TOTAL", "", "", "", "", "", r.sum.opening, r.sum.received, r.sum.sold, r.sum.damaged, r.sum.balance, r.sum.litres, r.sum.value.toFixed(2), ""];
+
+
+/** One green "Export" button that opens a small menu: Excel (formatted) or CSV (plain data). */
+function exportMenu(id) {
+  const chev = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>';
+  return `<div class="dd" id="${id}Exp"><button type="button" class="btn success" id="${id}ExpBtn" aria-haspopup="menu" aria-expanded="false">${icon("download")}Export${chev}</button>
+    <div class="dd-menu" role="menu">
+      <button type="button" role="menuitem" data-exp="xls"><span class="dd-ico xls">XLS</span><span><b>Excel</b><small>Formatted report, opens in Excel</small></span></button>
+      <button type="button" role="menuitem" data-exp="csv"><span class="dd-ico csv">CSV</span><span><b>CSV</b><small>Plain data for other systems</small></span></button>
+    </div></div>`;
+}
+function wireExportMenu(id, getReport) {
+  const box = document.getElementById(id + "Exp"), btn = document.getElementById(id + "ExpBtn");
+  const close = () => { box.classList.remove("open"); btn.setAttribute("aria-expanded", "false"); };
+  btn.addEventListener("click", e => { e.stopPropagation(); const o = box.classList.toggle("open"); btn.setAttribute("aria-expanded", o); });
+  document.addEventListener("click", e => { if (!box.contains(e.target)) close(); });
+  document.addEventListener("keydown", e => { if (e.key === "Escape") { close(); btn.focus(); } });
+  box.querySelectorAll("[data-exp]").forEach(b => b.addEventListener("click", () => { close(); const r = getReport(); (b.dataset.exp === "xls" ? exportExcel : exportCSV)(r); toast("Report exported as " + b.dataset.exp.toUpperCase()); }));
+}
+
+/** CSV laid out like the printed report: title block, key figures, stock table, grand total and signature lines. */
+function exportCSV(r) {
+  const q = v => /[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : v;
+  const lines = [["IPTB SDN BHD - BURAQOIL"], ["Lubricant Stock Management System"], [r.title.toUpperCase()], [],
+    ...reportInfo(r), [], ["KEY FIGURES"], ...reportKpis(r), [], ["STOCK DETAILS"], TBL_HEAD, ...r.rows.map(tblRow), tblTotal(r), [],
+    ["Balance = opening + received - sold - damaged/expired. Value = balance x cost price."], [],
+    ...(r.type === "product" && r.ledger ? [["STOCK MOVEMENTS"], ["Date", "Location", "Movement", "Reference", "In", "Out", "Balance"], ...r.ledger.map(m => [m.date, locShort(m.loc), m.kind, m.ref, m.inQty || "", m.outQty || "", m.balance]), []] : []),
+    [], ["Prepared by: ______________________", "", "Checked by: ______________________", "", "Approved by: ______________________"], ["Name, position and signature"]];
+  downloadFile(exportName(r, "csv"), "text/csv;charset=utf-8", lines.map(l => l.map(q).join(",")).join("\r\n"));
+}
+
+/** Excel file (HTML table that Excel opens with its colours and borders) with the same layout as the printed report. */
+function exportExcel(r) {
+  const N = 14, h = esc;
+  const td = (v, st = "", span = 1) => `<td${span > 1 ? ` colspan="${span}"` : ""} style="${st}">${h(v)}</td>`;
+  const B = "border:1px solid #cfd4da;";
+  const num = "mso-number-format:'\\#\\,\\#\\#0';text-align:right;";
+  let t = `<tr><td colspan="${N}" style="background:#d7191f;color:#fff;font:bold 18pt Arial;height:34px">BURAQOIL &nbsp;·&nbsp; IPTB SDN BHD</td></tr>
+  <tr><td colspan="${N}" style="background:#f5c400;height:5px;font-size:2pt">&nbsp;</td></tr>
+  <tr><td colspan="${N}" style="font:bold 16pt Arial;height:32px">${h(r.title)}${r.id ? " &nbsp;<span style='color:#b51318'>" + h(r.id) + "</span>" : " &nbsp;<span style='color:#b51318'>(PREVIEW - NOT SAVED)</span>"}</td></tr>
+  <tr><td colspan="${N}" style="color:#6b7280;font:9pt Arial">Lubricant Stock Management System</td></tr><tr><td colspan="${N}"></td></tr>`;
+  reportInfo(r).slice(2).forEach(([k, v]) => { t += `<tr>${td(k, "font:bold 9pt Arial;color:#6b7280;background:#f6f7f9;" + B, 2)}${td(v, "font:bold 10pt Arial;" + B, 12)}</tr>`; });
+  t += `<tr><td colspan="${N}"></td></tr><tr>`;
+  reportKpis(r).forEach(([k, v]) => { t += `<td colspan="${k.startsWith("Total") || k.startsWith("Stock") ? 2 : 2}" style="${B}border-top:3px solid #d7191f;font:bold 13pt Arial;height:30px">${h(v)}<br><span style="font:8pt Arial;color:#6b7280">${h(k.toUpperCase())}</span></td>`; });
+  t += `<td colspan="2"></td></tr><tr><td colspan="${N}"></td></tr><tr><td colspan="${N}" style="font:bold 12pt Arial;border-left:5px solid #d7191f">Stock details</td></tr><tr>`;
+  TBL_HEAD.forEach((c, i) => { t += td(c.toUpperCase(), `background:#1f2937;color:#fff;font:bold 9pt Arial;${i >= 6 && i <= 12 ? "text-align:right;" : ""}`); });
+  t += "</tr>";
+  const SC = { ok: "color:#047857;background:#d1fae5;", low: "color:#b45309;background:#fef3c7;", out: "color:#b91c1c;background:#fee2e2;" };
+  r.rows.forEach((x, i) => {
+    const bg = i % 2 ? "background:#f6f7f9;" : "", v = tblRow(x);
+    t += "<tr>" + v.map((c, j) => j === 13 ? td(c, `${B}font:bold 9pt Arial;text-align:center;${SC[x.status] || ""}`) : j >= 6 && j <= 12 ? td(c, `${B}${bg}font:10pt Arial;${j === 12 ? "mso-number-format:'0.00';" : num}${j === 10 ? "font-weight:bold;" : ""}`) : td(c, `${B}${bg}font:${j === 1 ? "bold " : ""}10pt Arial;`)).join("") + "</tr>";
+  });
+  const tot = tblTotal(r);
+  t += "<tr>" + td("GRAND TOTAL", "background:#eef0f3;border-top:2px solid #1f2937;font:bold 10pt Arial;", 6) + tot.slice(6).map(c => td(c, `background:#eef0f3;border-top:2px solid #1f2937;font:bold 10pt Arial;${num}`)).join("") + "</tr>";
+  t += `<tr><td colspan="${N}" style="font:italic 8pt Arial;color:#6b7280">Balance = opening + received − sold − damaged/expired. Value = balance × cost price. Status follows the alert rule in place when the report was generated.</td></tr>`;
+  if (r.type === "product" && r.ledger) {
+    t += `<tr><td colspan="${N}"></td></tr><tr><td colspan="${N}" style="font:bold 12pt Arial;border-left:5px solid #d7191f">Stock movements</td></tr><tr>${["Date", "Location", "Movement", "Reference", "In", "Out", "Balance"].map(c => td(c.toUpperCase(), "background:#1f2937;color:#fff;font:bold 9pt Arial;")).join("")}</tr>`;
+    r.ledger.forEach(m => { t += `<tr>${[m.date, locShort(m.loc), m.kind, m.ref, m.inQty || "", m.outQty || "", m.balance].map(c => td(c, B + "font:10pt Arial;")).join("")}</tr>`; });
+  }
+  t += `<tr><td colspan="${N}" style="height:40px"></td></tr><tr>${["Prepared by", "Checked by", "Approved by"].map(c => td(c, "font:bold 10pt Arial;border-top:1px solid #111;", 4)).join("")}<td colspan="2"></td></tr>
+  <tr>${["Name, position and signature", "Name, position and signature", "Name, position and signature"].map(c => td(c, "font:8pt Arial;color:#6b7280;", 4)).join("")}<td colspan="2"></td></tr>
+  <tr><td colspan="${N}" style="font:8pt Arial;color:#6b7280;border-top:1px solid #cfd4da">IPTB Sdn Bhd · BURAQOIL · System-generated report</td></tr>`;
+  const widths = [10, 26, 12, 12, 9, 12, 10, 10, 9, 10, 10, 10, 13, 14];
+  const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><head><meta charset="utf-8"><!--[if gte mso 9]><xml><x:ExcelWorkbook><x:ExcelWorksheets><x:ExcelWorksheet><x:Name>Report</x:Name><x:WorksheetOptions><x:DisplayGridlines/><x:FitToPage/><x:Print><x:FitHeight>0</x:FitHeight><x:ValidPrinterInfo/></x:Print></x:WorksheetOptions></x:ExcelWorksheet></x:ExcelWorksheets></x:ExcelWorkbook></xml><![endif]--></head><body><table style="border-collapse:collapse;font-family:Arial"><colgroup>${widths.map(w => `<col width="${w * 7}">`).join("")}</colgroup>${t}</table></body></html>`;
+  downloadFile(exportName(r, "xls"), "application/vnd.ms-excel", html);
 }
 
 // ------------------------------------------------------------------ charts
@@ -293,6 +364,55 @@ function wireReportBody(root) {
   $$("[data-rs]", root).forEach(b => b.addEventListener("click", () => { st = b.dataset.rs; $$("[data-rs]", root).forEach(x => x.setAttribute("aria-pressed", x === b)); apply(); }));
 }
 
+
+// ------------------------------------------------------------------ printable report (A4 landscape)
+function printDocHTML(r) {
+  const saved = !!r.id, gen = saved ? genText(r.generatedAt) : new Date().toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
+  const flagged = r.rows.filter(x => x.status === "low" || x.status === "out");
+  const kp = (v, l, c) => `<div class="pd-kpi ${c || ""}"><b>${v}</b><span>${l}</span></div>`;
+  return `<div class="pd-page">
+  <div class="pd-head">
+    <img src="assets/logo.png" alt="BURAQOIL">
+    <div class="pd-co"><b>IPTB Sdn Bhd</b><span>BURAQOIL · Lubricant Stock Management System</span></div>
+    <div class="pd-title"><small>${saved ? "Report ID " + esc(r.id) : "PREVIEW · NOT SAVED"}</small><h1>${esc(r.title)}</h1></div>
+  </div>
+  <div class="pd-info">
+    <div><label>Period covered</label>${periodText(r.from, r.to)}</div>
+    <div><label>Location</label>${esc(locLabel(r.loc))}</div>
+    <div><label>Filters</label>${esc(r.filters.slice(1).join(" · ") || "None")}</div>
+    <div><label>Generated</label>${gen}</div>
+  </div>
+  <div class="pd-kpis">
+    ${kp(n0(r.sum.balance), "Closing balance (units)")}${kp(lit(r.sum.litres) + " L", "Total litres")}${kp("RM " + rm(r.sum.value), "Stock value")}
+    ${kp(n0(r.sum.sold), "Units sold")}${kp("RM " + rm(r.sum.salesValue), "Sales value")}${kp(r.sum.low + " / " + r.sum.out, "Low / out of stock", r.sum.low + r.sum.out ? "warn" : "")}
+  </div>
+  <h2 class="pd-h">Stock details</h2>
+  <table class="pd-table"><thead><tr><th>SKU</th><th>Product</th><th>Location</th><th class="num">Opening</th><th class="num">Received</th><th class="num">Sold</th><th class="num">Dmg / exp</th><th class="num">Balance</th><th class="num">Litres</th><th class="num">Value (RM)</th><th>Status</th></tr></thead>
+  <tbody>${r.rows.map(x => `<tr><td>${esc(x.sku)}</td><td><b>${esc(x.name)}</b><i>${esc(x.brand)} · ${esc(x.grade)} · ${pack(x.packL)}</i></td><td>${esc(locShort(x.loc))}</td>
+    <td class="num">${n0(x.opening)}</td><td class="num">${n0(x.received)}</td><td class="num">${n0(x.sold)}</td><td class="num">${n0(x.damaged)}</td><td class="num"><b>${n0(x.balance)}</b></td><td class="num">${lit(x.litres)}</td><td class="num">${rm(x.value)}</td>
+    <td><span class="pd-st ${x.status}">${STATUS_LABEL[x.status] || x.status}</span></td></tr>`).join("") || `<tr><td colspan="11" class="pd-none">No products in this report.</td></tr>`}</tbody>
+  <tfoot><tr><td colspan="3">GRAND TOTAL</td><td class="num">${n0(r.sum.opening)}</td><td class="num">${n0(r.sum.received)}</td><td class="num">${n0(r.sum.sold)}</td><td class="num">${n0(r.sum.damaged)}</td><td class="num">${n0(r.sum.balance)}</td><td class="num">${lit(r.sum.litres)}</td><td class="num">${rm(r.sum.value)}</td><td></td></tr></tfoot></table>
+  <p class="pd-note">Balance = opening + received − sold − damaged/expired. Value = balance × cost price. Status follows the alert rule in place when the report was generated.</p>
+  ${flagged.length ? `<h2 class="pd-h">Products needing re-order (${flagged.length})</h2>
+  <table class="pd-table pd-small"><thead><tr><th>SKU</th><th>Product</th><th>Location</th><th class="num">In stock</th><th>Status</th></tr></thead><tbody>${flagged.map(x => `<tr><td>${esc(x.sku)}</td><td>${esc(x.name)} <i>${esc(x.brand)} · ${esc(x.grade)}</i></td><td>${esc(locShort(x.loc))}</td><td class="num"><b>${n0(x.balance)}</b></td><td><span class="pd-st ${x.status}">${STATUS_LABEL[x.status]}</span></td></tr>`).join("")}</tbody></table>` : ""}
+  ${r.type === "product" && r.ledger ? `<h2 class="pd-h">Stock movements</h2><table class="pd-table pd-small"><thead><tr><th>Date</th><th>Location</th><th>Movement</th><th>Reference</th><th class="num">In</th><th class="num">Out</th><th class="num">Balance</th></tr></thead><tbody>${r.ledger.map(m => `<tr><td>${fmtDate(m.date)}</td><td>${esc(locShort(m.loc))}</td><td>${m.kind}</td><td>${esc(m.ref)}</td><td class="num">${m.inQty || ""}</td><td class="num">${m.outQty || ""}</td><td class="num">${n0(m.balance)}</td></tr>`).join("") || `<tr><td colspan="7" class="pd-none">No movements in this period.</td></tr>`}</tbody></table>` : ""}
+  <div class="pd-sign">
+    <div><span></span><b>Prepared by</b><small>Name, position and signature</small><small>Date:</small></div>
+    <div><span></span><b>Checked by</b><small>Name, position and signature</small><small>Date:</small></div>
+    <div><span></span><b>Approved by</b><small>Name, position and signature</small><small>Date:</small></div>
+  </div>
+  <div class="pd-foot"><span>IPTB Sdn Bhd · BURAQOIL · ${saved ? esc(r.id) + " · " : ""}${esc(r.title)} · ${periodText(r.from, r.to)}</span><span>Printed ${new Date().toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })} · System-generated report</span></div>
+  </div>`;
+}
+function printReport(r) {
+  document.getElementById("printDoc")?.remove();
+  const d = document.createElement("div"); d.id = "printDoc"; d.innerHTML = printDocHTML(r); document.body.appendChild(d);
+  const done = () => { d.remove(); window.removeEventListener("afterprint", done); };
+  window.addEventListener("afterprint", done);
+  const imgs = [...d.querySelectorAll("img")].filter(i => !i.complete);
+  Promise.all(imgs.map(i => new Promise(res => { i.onload = i.onerror = res; }))).then(() => window.print());
+}
+
 // ------------------------------------------------------------------ layout
 function layout(page, head, body) {
   document.body.innerHTML = `
@@ -330,6 +450,7 @@ function locBar() {
 const crumbs = (...parts) => parts.map(([t, h]) => (h ? `<a href="${h}">${t}</a>` : `<span>${t}</span>`)).join(" / ");
 function flashHTML() {
   let f = null; try { f = sessionStorage.getItem("m4flash"); sessionStorage.removeItem("m4flash"); } catch (e) {}
+  if (f) setTimeout(() => { const el = document.querySelector(".flash"); if (!el) return; el.style.transition = "opacity .4s"; el.style.opacity = "0"; setTimeout(() => el.remove(), 400); }, 5000);
   return f ? `<div class="flash ok" role="status">✓ ${esc(f)}</div>` : "";
 }
 function setFlash(m) { try { sessionStorage.setItem("m4flash", m); } catch (e) {} }
@@ -505,7 +626,7 @@ Pages.generate = () => {
         <h2 style="font-size:22px">${esc(current.title)}<span class="preview-flag">Preview · not saved</span></h2>
         <div class="report-meta"><span><b>Period:</b> ${periodText(current.from, current.to)}</span><span><b>Location:</b> ${esc(locLabel(current.loc))}</span></div>
         <div class="filters-used">${current.filters.map(f => `<span>${esc(f)}</span>`).join("")}</div></div>
-      <div class="page-actions"><button class="btn" id="pCsv">${icon("download")}Export CSV</button><button class="btn" id="pPrint">${icon("print")}Print</button><button class="btn primary" id="pSave">${icon("save")}Save report</button></div></div>
+      <div class="page-actions">${exportMenu("p")}<button class="btn" id="pPrint">${icon("print")}Print</button><button class="btn primary" id="pSave">${icon("save")}Save report</button></div></div>
       ${reportBody(current)}`;
     wireReportBody($("#preview"));
     $("#pSave").onclick = () => {
@@ -516,8 +637,8 @@ Pages.generate = () => {
         location.href = "report.php?id=" + res.id;
       });
     };
-    $("#pPrint").onclick = () => window.print();
-    $("#pCsv").onclick = () => exportCSV(current);
+    $("#pPrint").onclick = () => printReport(current);
+    wireExportMenu("p", () => current);
     $("#preview").scrollIntoView({ behavior: "smooth", block: "start" });
   };
   form.addEventListener("submit", e => { e.preventDefault(); run(); });
@@ -542,8 +663,9 @@ Pages.reports = () => {
       <button class="btn ghost" id="sClear">Clear</button>
     </div>
     <div class="err" id="sErr" style="margin:12px 20px 0"></div>
+    <div class="tbl-meta"><b id="sCount"></b><span>Newest first · click a report ID to open it</span></div>
     <div class="table-wrap"><table>
-      <thead><tr><th>Report ID</th><th>Report</th><th>Period</th><th class="loccol">Location</th><th>Filters</th><th class="num">Closing units</th><th class="num">Stock value (RM)</th><th>Generated</th><th>Actions</th></tr></thead>
+      <thead><tr><th>Report ID</th><th>Report</th><th>Period</th><th class="loccol">Location</th><th>Filters</th><th class="num">Units</th><th class="num">Value (RM)</th><th>Generated</th><th><span class="sr">Actions</span></th></tr></thead>
       <tbody id="sRows"></tbody></table></div>
   </div>`);
   const draw = () => {
@@ -552,11 +674,21 @@ Pages.reports = () => {
     const p = pid ? prod(pid) : null;
     const rows = visibleReports().filter(r => (!f || r.to >= f) && (!t || r.from <= t) && (!ty || r.type === ty)
       && (!b || r.rows.some(x => x.brand === b)) && (!p || r.rows.some(x => x.sku === p.sku)));
-    $("#sRows").innerHTML = rows.map(r => `<tr>
-      <td><a class="link" href="report.php?id=${r.id}">${esc(r.id)}</a></td><td>${esc(r.title)}</td><td>${periodText(r.from, r.to)}</td><td class="loccol">${esc(r.loc ? locShort(r.loc) : "All locations")}</td>
-      <td><span class="sub" style="font-size:13px">${esc(r.filters.slice(1).join(" · "))}</span></td>
-      <td class="num">${n0(r.sum.balance)}</td><td class="num">${rm(r.sum.value)}</td><td>${genText(r.generatedAt)}</td>
-      <td><div class="row-actions"><a class="link" href="report.php?id=${r.id}">View</a><button class="link danger" data-del="${r.id}">Delete</button></div></td></tr>`).join("")
+    const shortPeriod = (f, t) => { if (f === t) return fmtDate(f); const a = fmtDate(f).split(" "), b = fmtDate(t).split(" "); return (a[2] === b[2] ? a[0] + " " + a[1] : fmtDate(f)) + " – " + fmtDate(t); };
+    const TI = { daily: "D", monthly: "M", range: "R", product: "P" };
+    const days = r => Math.round((new Date(r.to) - new Date(r.from)) / 864e5) + 1;
+    $("#sCount").textContent = rows.length + (rows.length === 1 ? " report" : " reports") + (rows.length !== visibleReports().length ? " of " + visibleReports().length : "");
+    $("#sRows").innerHTML = rows.map(r => {
+      const fl = r.filters.slice(2).filter(x => !/^All /.test(x));
+      return `<tr>
+      <td><a class="rid" href="report.php?id=${r.id}">${esc(r.id)}</a></td>
+      <td><div class="rtype"><span class="rt-ico ${r.type}">${TI[r.type] || "R"}</span><div><b>${esc(r.title)}</b><span class="sub">${esc(TYPE_LABEL[r.type] || "")}</span></div></div></td>
+      <td><b class="pd">${shortPeriod(r.from, r.to)}</b><span class="sub">${days(r)} day${days(r) === 1 ? "" : "s"}</span></td>
+      <td class="loccol"><span class="chip-loc">${esc(r.loc ? locShort(r.loc) : "All locations")}</span></td>
+      <td>${fl.length ? fl.map(x => `<span class="chip-f">${esc(x)}</span>`).join("") : '<span class="muted-dash">No filters</span>'}</td>
+      <td class="num"><b>${n0(r.sum.balance)}</b></td><td class="num">${rm(r.sum.value)}</td>
+      <td><b class="pd">${fmtDate(r.generatedAt.slice(0, 10))}</b><span class="sub">${r.generatedAt.slice(11, 16)}</span></td>
+      <td><div class="row-actions"><a class="btn sm" href="report.php?id=${r.id}">${icon("eye")}View</a><button class="icon-btn danger" data-del="${r.id}" title="Delete ${esc(r.id)}" aria-label="Delete ${esc(r.id)}">${icon("trash")}</button></div></td></tr>`; }).join("")
       || `<tr><td colspan="9"><div class="empty">${visibleReports().length ? "<b>No reports match</b>Try adjusting the filters above." : '<b>No saved reports yet</b><br><a class="btn primary" href="generate.php">Generate report</a>'}</div></td></tr>`;
     $$("[data-del]").forEach(btn => btn.onclick = () => {
       const r = findReport(btn.dataset.del);
@@ -586,11 +718,11 @@ Pages.report = () => {
     title: `${esc(r.title)} <span class="sub" style="display:inline;font-size:16px;font-weight:600">${esc(r.id)}</span>`,
     extra: `<div class="report-meta"><span><b>Period:</b> ${periodText(r.from, r.to)}</span><span><b>Location:</b> ${esc(locLabel(r.loc))}</span><span><b>Generated:</b> ${genText(r.generatedAt)}</span><span><b>By:</b> Store manager</span></div>
             <div class="filters-used">${r.filters.map(f => `<span>${esc(f)}</span>`).join("")}</div>`,
-    actions: `<a class="btn" href="reports.php">${icon("back")}Back</a><button class="btn danger" id="rDel">${icon("trash")}Delete</button><button class="btn" id="rCsv">${icon("download")}Export CSV</button><button class="btn primary" id="rPrint">${icon("print")}Print</button>`,
+    actions: `<a class="btn" href="reports.php">${icon("back")}Back</a><button class="btn danger" id="rDel">${icon("trash")}Delete</button>${exportMenu("r")}<button class="btn primary" id="rPrint">${icon("print")}Print</button>`,
   }, reportBody(r));
   wireReportBody(document);
-  $("#rPrint").onclick = () => window.print();
-  $("#rCsv").onclick = () => exportCSV(r);
+  $("#rPrint").onclick = () => printReport(r);
+  wireExportMenu("r", () => r);
   $("#rDel").onclick = () => confirmBox("Delete report?", `${r.id} · ${r.title} will be removed. This cannot be undone.`, "Delete", () => {
     postForm("report_delete", [["id", r.id]]).then(res => {
       if (!res.ok) { toast(res.error || "Could not delete the report."); return; }
@@ -624,13 +756,21 @@ Pages.settings = () => {
     </form>
     <form class="card" id="prodForm" novalidate>
       <div class="card-head"><div><h3>Alert level per product</h3><p>Leave empty to use the min stock from Module 1. Give fast-selling products a higher level, or switch alerts off for products being phased out.</p></div></div>
+      <div class="toolbar">
+        <label class="field grow">Search<input id="pQ" type="search" placeholder="SKU, product, brand or grade"></label>
+        <label class="field">Brand<select id="pBrand">${opt("", "All brands", "")}${brands().map(b => opt(b, b, "")).join("")}</select></label>
+        <label class="field">Type<select id="pType">${opt("", "All types", "")}${ptypes().map(b => opt(b, b, "")).join("")}</select></label>
+        <div class="field">Show<div class="chips" role="group" aria-label="Show products">${[["", "All"], ["custom", "Custom level"], ["off", "Alerts off"]].map(([k, l]) => `<button type="button" class="chipbtn" data-pf="${k}" aria-pressed="${k === "" ? "true" : "false"}">${l}</button>`).join("")}</div></div>
+      </div>
+      <div class="tbl-meta"><b id="pCount"></b><span>Filtering only changes what you see. Every product is still saved.</span></div>
       <div class="table-wrap"><table>
         <thead><tr><th>SKU</th><th>Product</th><th class="num">Min stock (M1)</th><th>Custom alert level</th><th>Alerts</th><th class="num">Flag at or below</th></tr></thead>
-        <tbody>${DB.products.map(p => `<tr><td>${esc(p.sku)}</td><td><span class="pname">${esc(p.name)}</span><span class="sub">${esc(p.grade)} · ${pack(p.packL)}</span></td>
-          <td class="num">${p.minStock}</td>
-          <td><input class="settings-input" type="number" min="0" step="1" data-level="${p.id}" value="${S.prodRule[p.id]?.level ?? ""}" placeholder="${p.minStock}" aria-label="Custom alert level for ${esc(p.sku)}"></td>
-          <td><label style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-on="${p.id}" ${S.prodRule[p.id]?.enabled !== false ? "checked" : ""}> On</label></td>
-          <td class="num">${triggerLevel(p)}</td></tr>`).join("")}</tbody></table></div>
+        <tbody>${DB.products.map(p => { const pr = S.prodRule[p.id], on = pr?.enabled !== false, cust = pr?.level != null && pr?.level !== "";
+          return `<tr class="${on ? "" : "row-off"}" data-prow="${p.id}" data-text="${esc((p.sku + " " + p.name + " " + p.brand + " " + p.grade).toLowerCase())}" data-brand="${esc(p.brand)}" data-ptype="${esc(p.type)}"><td><span class="skuchip">${esc(p.sku)}</span></td><td><span class="pname">${esc(p.name)}</span><span class="sub">${esc(p.brand)} · ${esc(p.grade)} · ${pack(p.packL)}</span></td>
+          <td class="num muted-num">${p.minStock}</td>
+          <td><input class="settings-input lvl ${cust ? "custom" : ""}" type="number" min="0" step="1" data-level="${p.id}" value="${pr?.level ?? ""}" placeholder="${p.minStock}" aria-label="Custom alert level for ${esc(p.sku)}"><span class="lvl-hint">${cust ? "Custom" : "Default"}</span></td>
+          <td><label class="switch"><input type="checkbox" data-on="${p.id}" ${on ? "checked" : ""}><span class="slider"></span><span class="sw-txt">${on ? "On" : "Off"}</span></label></td>
+          <td class="num"><span class="flagpill" data-flag="${p.id}">${on ? triggerLevel(p) : "Off"}</span></td></tr>`; }).join("")}<tr id="pNone" class="hidden"><td colspan="6"><div class="empty"><b>No products match</b>Try another search or clear the filters.</div></td></tr></tbody></table></div>
       <div class="err" id="prodErr" role="alert" style="margin:0 20px 14px"></div>
       <div class="form-foot"><button class="btn" type="button" id="resetRules">Reset to default</button><button class="btn primary" type="submit">Save product levels</button></div>
     </form>
@@ -657,6 +797,35 @@ Pages.settings = () => {
       setFlash("Alert rule saved."); location.reload();
     });
   });
+  const refreshFlag = id => {
+    const p = prod(id), on = $(`[data-on="${id}"]`).checked, v = $(`[data-level="${id}"]`).value.trim();
+    const lvl = v === "" || isNaN(+v) ? p.minStock : Math.max(0, Math.floor(+v));
+    $(`[data-flag="${id}"]`).textContent = !on ? "Off" : S.rule.mode === "buffer" ? Math.ceil(lvl * (1 + S.rule.buffer / 100)) : lvl;
+  };
+  $$("#prodForm [data-on]").forEach(cb => cb.addEventListener("change", () => {
+    const row = cb.closest("tr"), p = prod(cb.dataset.on);
+    row.classList.toggle("row-off", !cb.checked); row.querySelector(".sw-txt").textContent = cb.checked ? "On" : "Off";
+    refreshFlag(cb.dataset.on);
+  }));
+  $$("#prodForm [data-level]").forEach(inp => inp.addEventListener("input", () => {
+    const has = inp.value.trim() !== ""; inp.classList.toggle("custom", has); inp.nextElementSibling.textContent = has ? "Custom" : "Default";
+    refreshFlag(inp.dataset.level);
+  }));
+  let pf = "";
+  const filterProducts = () => {
+    const q = $("#pQ").value.trim().toLowerCase(), b = $("#pBrand").value, t = $("#pType").value;
+    let shown = 0;
+    $$("#prodForm [data-prow]").forEach(tr => {
+      const id = tr.dataset.prow, off = !$(`[data-on="${id}"]`).checked, cust = $(`[data-level="${id}"]`).value.trim() !== "";
+      const ok = (!q || tr.dataset.text.includes(q)) && (!b || tr.dataset.brand === b) && (!t || tr.dataset.ptype === t) && (pf === "" || (pf === "custom" && cust) || (pf === "off" && off));
+      tr.classList.toggle("hidden", !ok); if (ok) shown++;
+    });
+    $("#pNone").classList.toggle("hidden", shown > 0);
+    $("#pCount").textContent = "Showing " + shown + " of " + DB.products.length + " products";
+  };
+  ["#pQ", "#pBrand", "#pType"].forEach(sel => $(sel).addEventListener("input", filterProducts));
+  $$("[data-pf]").forEach(btn => btn.addEventListener("click", () => { pf = btn.dataset.pf; $$("[data-pf]").forEach(x => x.setAttribute("aria-pressed", x === btn)); filterProducts(); }));
+  filterProducts();
   $("#prodForm").addEventListener("submit", e => {
     e.preventDefault();
     const pairs = [];
